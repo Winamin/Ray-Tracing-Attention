@@ -3,28 +3,31 @@
 [English](README.md) | [简体中文](README.zh-CN.md)|[BuildModel](COMPILER.md)
 ![rt_geometry inference workflow](docs/images/ray_tracing_attention_workflow.png)
 
+*Panel b illustrates the original paired-plane arithmetic. The current projection uses the mantissa triangle described below.*
+
 **Ray-intersection arithmetic for attention, SwiGLU, and vocabulary readout, connected to complete model states and native token output.**
 
-Ray Tracing Attention (RTA) is a Vulkan inference stack for large language models. One compiler supports GGUF and Hugging Face safetensors. Export preserves source Q4_K, Q6_K, BF16, FP16, and F32 payloads by default, with optional FP16 conversion for selected tensors. Zero-training translation and native generation have been verified on QwenFlash 9B and Qwen3.5 2B using the default backends.
+Ray Tracing Attention (RTA) is a Vulkan inference stack for large language models. Its compiler reads GGUF and Hugging Face safetensors and supports Q4_K, Q6_K, NVFP4, BF16, FP16, and F32 coefficients. Packed NVFP4 projections retain their scale and value bits when tiled during export. Selected tensors can also be converted to FP16. Zero-training translation and native generation have been verified on QwenFlash 9B and Qwen3.5 2B using the default backends.
 
-The `rt_geometry` backend queries a reusable arithmetic BVH. Shaders encode operands, recover fragments, organize reductions, and synchronize buffers. The current pure geometry path gives every coordinate pair one plane intersection, so a row costs one ray query per pair plus an FP32 reduction. Existing preparation interfaces provide normalization, positional processing, and history writes.
+The `rt_geometry` backend uses a reusable arithmetic BVH. For tiled NVFP4 projections it builds one product table per input vector. Every output row reads the same table, and projections with the same input can share it. Install the compiler extra before compiling the model.
 
 ```powershell
-rt-chat --attention-backend rt_geometry --mlp-backend rt_geometry
+rt-compile "path/to/QwenPaw-Flash-9B-NVFP4.gguf" --output .local/models/qwenpaw-nvfp4
+rt-chat --asset .local/models/qwenpaw-nvfp4/optical_model.bin --attention-backend rt_geometry --mlp-backend rt_geometry
 ```
 
 The default backend is `standard`. Attention and MLP can be selected independently; either geometric choice also enables the geometric LM Head.
 
 ## How the arithmetic moves into geometry
 
-The ray origin, direction, and field identity encode operands. A hit returns a numerical parameter and a primitive identity:
+The ray origin, direction, and field identity encode operands. A committed triangle hit exposes the ray parameter $t$, two barycentric coordinates $u,v$, and its identity $\iota$.
 
 $$
-\mathcal Q_{\mathcal F}(\mathbf o,\mathbf d)=(t,\iota),\qquad
+\mathcal Q_{\mathcal F}(\mathbf o,\mathbf d)=(t,u,v,\iota),\qquad
 \mathbf r(t)=\mathbf o+t\mathbf d.
 $$
 
-The parameter $t$ supports value recovery; $\iota$ verifies coefficients or selects an original operand. The direction uses its submitted parameterization. One TLAS organizes five triangle fields, reused across layers, query heads, and tokens.
+One TLAS holds five arithmetic fields shared across layers, attention heads, and tokens. The scalar operators read $t$ or the hit identity. Matrix product tables use $t,u,v$ together.
 
 | Field | Geometry | Hit use |
 |---|---|---|
@@ -32,49 +35,27 @@ The parameter $t$ supports value recovery; $\iota$ verifies coefficients or sele
 | Unit plane | $z=1$ | prepare reusable reciprocal $1/b$ |
 | Exponential strips | piecewise triangles on $[-1,1]$ | interpolate $2^x$ |
 | Comparison planes | $z=x$ and $z=y$ | select an operand by nearest-hit identity |
-| Paired coefficient planes | $z=z_p+c+\alpha(x-x_g)+\beta y$ | $t=c+\alpha x+\beta y$ |
+| Mantissa triangle | Right triangle in $z=0$, legs $L=32/3$ | $32(t,u,v)=3(m_0,m_1,m_2)$ in ideal arithmetic |
 
 For example, $\mathbf o=(0,b,-a)$ and $\mathbf d=(0,0,1)$ return $t=a+b$ on $z=y$. Starting at $(0,a,0)$ with direction $(0,0,b)$ returns $t=a/b$. Multiplication prepares $1/b$ on the unit plane, then queries the slope plane for $a/(1/b)$. Comparison uses signs and ray direction to preserve the original operand selected by the hit identity.
 
-### Paired fragments and the full row
+### One triangle hit for three input coordinates
 
-Rows are read in coordinate pairs. The current `rtDotPair` retains source bit encodings but queries rounded leading 8-bit coefficients. Inputs and product signs are encoded in the origin, with direction `(0,0,1)`; $x_g$ is the instance translation and $c$ the plane offset:
+For three positive normalized input mantissas $m_0,m_1,m_2\in[1/2,1)$, the shader sends a perpendicular ray from $(m_1,m_2,-m_0)$ in direction $(0,0,L)$. At the hit, $-m_0+tL=0$. The triangle vertices are $(0,0,0)$, $(L,0,0)$, and $(0,L,0)$, so $u=m_1/L$ and $v=m_2/L$. Multiplying the three returned values by 32 recovers $3m_0,3m_1,3m_2$. The shader restores each input's sign and binary exponent.
 
-$$
-\mathbf o=(x_g+x,y,z_p),\qquad t=c+\alpha x+\beta y.
-$$
+### NVFP4 projection and row reuse
 
-The shader restores the binary scale and removes the constant with one FP32 subtraction. Fragments then accumulate and reduce in FP32: the tree fixes the addition order, and only the coefficient products stay geometric. Under ideal intersections its root is the complete dot product of the rounded effective coefficients $\bar w$:
+An E2M1 nibble selects a sign and one of eight magnitudes. For tiles in the ordinary activation range, the shader builds a table for each coordinate $x_j$.
 
 $$
-y_r\approx\sum_b\phi_b=\bar w_r^{\mathsf T}h.
+T_j=(0,\ x_j/2,\ x_j,\ 3x_j/2,\ 2x_j,\ 3x_j,\ 4x_j,\ 6x_j).
 $$
 
-![rt_geometry paired intersections and geometric reduction](docs/images/ray_tracing_attention_compact_detail.png)
+Building it for a width-$K$ input takes $\lceil K/3\rceil$ arithmetic ray queries per token. For each group of 16 weights, a 32-lane subgroup loads the eight entries for four input coordinates at a time. Each output row selects entries with subgroup shuffles, applies the signs, and multiplies the group sum by the stored UE4M3 scale. The shader reduces 128-column partials in FP32. Gate and up share one table. The vocabulary head builds its table for the last token of each batch, including each decoding step.
 
-Matrix cells illustrate tensor shapes, and tree edges expose the reduction dependencies. The BVH performs intersections; device buffers store accumulation state across rays.
+### Other coefficient formats and history packets
 
-### Pure geometry fragments
-
-The current paired field gives every coefficient pair its own plane. 256 templates cover the second coefficient and 256 instances cover the first, so 65,536 planes span all pairs. Template $p$ is $z=8p+0.75+\frac{p}{256}y$, an instance adds the shear $\frac{g}{256}x$, and the ray starts at $(4g+x,\ y,\ 8p)$ with direction $(0,0,1)$:
-
-$$
-t=0.75+\frac{g}{256}\,x+\frac{p}{256}\,y .
-$$
-
-The coefficient keeps its sign and binary exponent; the plane identity carries the leading 8 bits of its significand, rounded to the nearest value and clamped at the top. A fragment is therefore
-
-$$
-\phi=2^{P+4}\left(t-0.75\right),
-$$
-
-where $P$ is the common binary exponent of the pair.
-
-One traversal per coordinate pair replaces the earlier chain of radix-256 digit segments and sign channels. A row now costs one ray query per pair plus FP32 accumulation, where the first geometry version spent more than a dozen intersections per pair on digits, channels, and geometric merges.
-
-### Source coefficients and history packets
-
-The default path reads packed source payloads. Q4_K scales and affine minima, and Q6_K scales, use geometric multiplication and subtraction; BF16, FP16, and F32 use their format readers. Optional FP16 export converts selected quantized tensors ahead of inference: `rt-compile <model> --fp16 --fp16-scope geometry` resolves the coefficient tensors the geometry path reads element by element, and the shader then reads a pair with one `unpackHalf2x16` instead of decoding a block header per element. The scope also accepts `all`, `ffn`, `ffn_word`, and `recurrent_ffn`. The plane still uses the leading 8 bits, so F16 export changes decode cost, not fragment precision. History packets retain their layouts and are addressed through format metadata.
+The generic `rtDotPair` path serves dynamic coefficients and existing packages. It rounds the normalized weight significand to eight bits and evaluates its four base-four digits with the multiples $0,m,2m,3m$ from the same triangle. Q4_K and Q6_K are decoded using their original block scales. History packets retain their Q4_K key and Q6_K value layouts.
 
 ## One layer's path
 
@@ -83,31 +64,27 @@ The default path reads packed source payloads. Q4_K scales and affine minima, an
 For a full-attention layer with both geometry backends selected:
 
 1. **Prepared input.** Embedding, RMSNorm, RoPE, Q/K normalization, and history quantization stay on the existing source path and hand over a prepared state and prepared history packets.
-2. **QKV projection.** Paired row dots for Q, K, the output gate, and V in one dispatch; the result is split by channel range into the same buffers the other backends use.
-3. **History update.** Prepared K/V are written into the existing causal history packets and the history BVH is updated.
-4. **Causal QK.** Each query head sends one micro-ray per coordinate pair. Score workgroups process history segments and reuse each ray within its segment. Every accepted primitive is verified against its slot and causal position, the two triangles of the same quad collapse to one receipt, and the dot pair is scaled with `rtMultiply()`.
+2. **QKV projection.** Tiled NVFP4 Q, K, V, and output-gate matrices share a table for the normalized input. Each projection writes to its existing output buffer.
+3. **History update.** Prepared K/V are written into causal history packets. Cached packets already present at the same positions stay in place. All layers and time segments query one immutable 16-plane history BVH and use the hit offset to address the corresponding token.
+4. **Causal QK.** On a K write, ray queries search a per-layer BVH for existing classes and a temporary BVH for earlier entries in the batch. Single-token writes check a small list of pending classes before ray traversal. The directory rebuilds after 16 single-token writes or a multi-token batch. The shader confirms candidates by comparing every quantized K word. Each history ray covers up to 16 positions and returns verified slots that all query heads share. Each head uses the stored class IDs to score one visible representative per class through the arithmetic BVH, then the shader copies that score to each original token before softmax.
 5. **Softmax.** Maximum through comparison planes and the shared tree, shifted energy through the exponential strips, denominator through the FP32 tree, probabilities through `rtDivide()`. Future positions are written as zero weight.
 6. **Value aggregation.** Every output coordinate keeps its own FP32 accumulator over geometric products; the probability is prepared once as a reciprocal and reused for both halves of the head width. An optional output gate applies `rtSigmoid()` before the result leaves the attention buffer.
-7. **Output projection and residual.** Paired row dots, then the residual add through `rtAdd()`.
-8. **MLP.** Gate and up run as two passes that share the input and keep their own coefficient encodings within a token tile; the up pass applies `rtSwiGLU()` against the stored gate value, the down projection uses the same paired path, and the residual add goes back through `rtAdd()`.
-9. **LM Head.** Vocabulary rows are verified against the covering structure, each row scores with geometric dots, and a comparison reduction across workgroups selects the token. Equal logits and signed zeros keep the original token-ID order. The token is written by the native worker and streamed to the CLI.
+7. **Output projection and residual.** The projection reads the attention output, then `rtAdd()` adds the residual.
+8. **MLP.** The NVFP4 gate and up projections share an input table. The up pass applies `rtSwiGLU()` to the saved gate value. Down builds a table from the activation, and `rtAdd()` adds the residual.
+9. **LM Head.** The worker verifies vocabulary coverage and scores output rows. The NVFP4 head uses tiled table lookups. A cross-workgroup comparison reduction selects the token, preserving token-ID order for equal logits and signed zeros. The native worker streams the result to the CLI.
 
 ### What still runs on the source path
 
-The geometry space covers projections, QK, softmax, full V aggregation, the attention gate, the MLP, the residual adds, and the LM Head. Embeddings and input preparation, RMSNorm, Q/K normalization, RoPE, history quantization and packing, the vocabulary covering build, tokenization, and the recurrent layers of hybrid models still use their existing implementations.
+Geometry covers projections, QK, softmax, full V aggregation, attention gating, MLP, residual adds, and vocabulary readout. Embeddings, RMSNorm, Q/K normalization, RoPE, history packing, tokenization, and the recurrent state update use the existing implementations. Recurrent layers can route tiled NVFP4 input and output projections through the same table lookup.
 
 ## Numerics
 
-The current path includes 8-bit coefficient rounding, FP32 intersection error, and exponential-strip interpolation. Complete coordinate coverage and numerical equivalence require separate validation. Fragment recovery also includes scale restoration and offset subtraction error.
-
-Dot fragments, the exponential, maximum, division, sigmoid, and residual adds remain geometric; partial sums and reduction trees accumulate in FP32 in the shader.
-
-The tables below were measured with the default backends.
+NVFP4 projections use the E2M1 codes and UE4M3 group scales in the model. Accuracy also depends on the FP32 triangle hit and the order of group and tile reductions. If any finite, nonzero input has magnitude below $2^{-125}$ or at least $2^{108}$, or if the FP32 reduction overflows, the reducer recomputes the entire row from the original FP32 activations and packed weights. A signed fixed-point integer accumulator preserves cancellation across the full exponent range and rounds the final sum once to FP32. The generic dot path rounds coefficient significands to eight bits. The softmax path interpolates exponential strips.
 
 ## Key capabilities
 
 - **Unified model compilation.** GGUF files and Hugging Face safetensors directories share one entry point. The model spec describes the vocabulary, head dimensions, GQA, layer order, RoPE, and recurrent state, and the native pipeline is built from that spec.
-- **Geometric attention and MLP.** Rays query the causal history BVH, the arithmetic BVH, and the vocabulary covering; every contribution comes from a real committed hit. Q4_K / Q6_K blocks decode 256 coefficients in parallel, and small parameters keep their source precision.
+- **Geometric attention and MLP.** Rays query causal history, the arithmetic fields, and vocabulary coverage. NVFP4 projections reuse the values from each arithmetic hit across output rows.
 - **Validated reply cache.** Each verified reply and its successor address enter the causal answer tree. A full request hit replays the verified path and streams cached tokens without a forward pass; a new branch runs the forward pass.
 - **GPU-resident execution.** Intermediate signals stay on the GPU, and the native worker generates continuously. Input embeddings and the LM Head keep a single copy of the original payload.
 - **True per-token streaming.** The CLI receives and refreshes each token as the model emits it. The status line shows RT query timing, sensor readings, generation speed, and GPU memory; `/fx` expands the detailed report.
@@ -144,21 +121,21 @@ rt-chat --attention-backend rt_geometry --mlp-backend rt_geometry
 
 `--activate` sets the machine-default model; `RT_MODEL` points to a model directory and `RT_HOME` to the local asset and build-cache directory. Native builds are reused by model spec and source fingerprint. The default generation budget is **65536 tokens**.
 
-## Measured results
+## Historical Q4_K / Q6_K measurements
 
-`d8e86c2`. This is the data from the previous mixed tensor setup. The performance of the current pure RT Attention is still under optimization.
+The first table was published in `5af3e3f` for the 9B Q4_K / Q6_K model on an RTX 5060 Ti and carried forward in `d8e86c2`. These runs predate the NVFP4 `rt_geometry` implementation. Plain generation measures GPU decode. Tree replay streams an already verified reply from the cache.
 
 | Workload | Measured result |
 |---|---:|
 | Binary-search task, 128 tokens, plain generation GPU | 38.48 token/s |
-| 128-token causal Tree replay, CLI per-token generation | 11960 token/s |
+| 128-token causal Tree replay, CLI token stream | 11960 token/s |
 | Same replay as a full request including prefix recovery | 10014 token/s |
 | 128 Tree hits, generation GPU total | 1.473 ms |
 | 25-token prefill, GPU | 70.53 ms |
 | 256-token prefill, GPU | 91.18 ms · 2808 token/s |
 | 1024-token prefill, GPU | 375.40 ms · 2728 token/s |
 
-Four rounds of real tasks read this project's runtime, builder, attention intersection and exact duplicate classification, and causal cache sources, analyzing startup and build reuse, query granularity, full packets and column equivalence, and cache branches in turn, with a review at the end. Each round's verification receipts enter the next round's context, inputs come from the actual sources and prior replies, request time includes prefix processing and full generation, and tokenization finishes before the request.
+The four code-analysis rounds used QwenFlash 9B with `grouped_rt` attention and the `standard` MLP. They read this project's runtime, builder, attention intersection and exact duplicate classification, and causal cache sources, analyzing startup and build reuse, query granularity, full packets and column equivalence, and cache branches in turn, with a review at the end. Each round's verification receipts enter the next round's context, inputs come from the actual sources and prior replies, request time includes prefix processing and full generation, and tokenization finishes before the request.
 
 | Round | Code analysis task | Input tokens | Output tokens | First branch request ms | Same-branch cache replay ms |
 |---:|---|---:|---:|---:|---:|
@@ -168,6 +145,8 @@ Four rounds of real tasks read this project's runtime, builder, attention inters
 | 4 | Causal cache branch review | 5792 | 121 | 20799.59 | 4.56 |
 
 ## Long context and memory
+
+The capacity sweep used `standard` attention and MLP with the Q4_K / Q6_K model. The BF16 column gives the calculated KV payload.
 
 | History slots | RTA history packet MiB | BF16 KV payload MiB (formula) | RTA device allocation MiB (cache on/off) | Driver peak increment MiB (cache on/off) | Same-source Vulkan peak increment MiB |
 |---:|---:|---:|---:|---:|---:|
@@ -191,9 +170,9 @@ The resident arithmetic space itself is five BLAS and one TLAS built once per wo
 | Interface | Native configuration |
 |---|---|
 | Model adapters | Text models of Qwen3.5, Qwen3, and Llama |
-| Coefficient formats | Q4_K, Q6_K, BF16, FP16, F32, original payloads translated |
+| Coefficient formats | Q4_K, Q6_K, NVFP4 (E2M1 with UE4M3 group scales), BF16, FP16, F32 |
 | Full attention | GQA, even head dimensions 2-256, partial or full standard RoPE dimensions, optional Q/K normalization and output gating |
-| Recurrent layers | 128-dim state heads, 4th-order convolution, configurable shared key and value heads; these layers keep the source path |
+| Recurrent layers | 128-dimensional state heads, four-tap convolution, configurable shared key and value heads, optional tiled NVFP4 projections |
 | Hidden and matrix widths | 256-coefficient block alignment; independent hidden, attention, and recurrence widths |
 | GGUF tokenization | Qwen2 / Qwen3.5 / Llama byte BPE; safetensors uses the source tokenizer and chat template |
 

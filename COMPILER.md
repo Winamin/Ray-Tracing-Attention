@@ -12,7 +12,7 @@ rt-chat
 
 | Source | Accepted input | Notes |
 |---|---|---|
-| GGUF file | `.gguf` with architectures `qwen35`, `qwen3`, or `llama` | Read through `gguf.GGUFReader`; tensors stay packed |
+| GGUF file | `.gguf` with architectures `qwen35`, `qwen3`, or `llama` | The compiler extra installs `gguf>=0.19`, including the NVFP4 reader |
 | Safetensors directory | `config.json` plus one or more `*.safetensors` shards | Uses the source `tokenizer.json` and chat template |
 
 The adapters reject what the native graph cannot run:
@@ -24,6 +24,19 @@ The adapters reject what the native graph cannot run:
 - Coefficient formats without a decoder.
 
 GGUF tokenizers are translated to `tokenizer.json` when the tokenizer is byte-level BPE (`tokenizer.ggml.model = gpt2`) and its preprocessor is `qwen2`, `qwen35`, or `llama-bpe`. Other preprocessors need a safetensors source.
+
+### NVFP4 GGUF
+
+Use a separate output directory for the packed NVFP4 asset and pass its `optical_model.bin` to `rt-chat`.
+
+```powershell
+rt-compile "path/to/QwenPaw-Flash-9B-NVFP4.gguf" --output .local/models/qwenpaw-nvfp4
+rt-chat --asset .local/models/qwenpaw-nvfp4/optical_model.bin --attention-backend rt_geometry --mlp-backend rt_geometry
+```
+
+GGML tensor type 40 holds 64 E2M1 weights in 36 bytes. Its first 32-bit word contains four UE4M3 scales, one per 16 weights. The other eight words contain the weight nibbles. The compiler accepts unit tensor-wide scales. It reads separate projection tensors as well as row-concatenated Q/K/V, recurrent QKV/gate, and recurrent beta/alpha.
+
+The exported matrix descriptor uses type 168 for tiled NVFP4. Within each tile of up to 128 output rows, words are ordered by 64-column block, then by word within the block, then by row. A partial final tile uses its actual row count and adds no padding. The scale and value bits keep the size of the original payload. An independent input embedding uses row-major type 40 for single-token lookup. A tied embedding and output head share one tiled record.
 
 ## Commands
 
@@ -39,12 +52,12 @@ rt-build DIR [--output DIR]
 | `--inspect` | Print the model specification as JSON and exit without writing assets. |
 | `--no-build` | Export the asset directory and skip the native build. |
 | `--activate` | Write `active_model.json` so `rt-chat` uses the new model by default. |
-| `--fp16` | Decode Q4_K / Q6_K coefficients to F16 at export time. |
+| `--fp16` | Decode the selected Q4_K, Q6_K, or NVFP4 coefficients to F16 at export time. |
 | `--fp16-scope SCOPE` | Which tensors `--fp16` converts: `all` (default), `recurrent_ffn`, `ffn`, `ffn_word`, or `geometry`. |
 
 Export runs the shape and format checks for the complete graph before it opens an output stream, then prints one progress line per layer.
 
-`--fp16-scope geometry` converts the tensors the geometry path reads element by element: the attention projections, the gate/up/down matrices, and the LM Head. `all` additionally converts every other Q4_K / Q6_K tensor except `token_embd.weight`, which is an embedding lookup. F16 conversion changes decode cost, not the plane precision of the geometry path.
+`--fp16-scope geometry` converts selected attention projections, the gate/up/down matrices, and a separate LM head. With NVFP4 input, the default packed export enables geometry table lookup across output rows. A projection explicitly converted to F16 uses the generic coefficient decoder. A tied embedding and output head keep one packed payload.
 
 ## Asset directory
 
@@ -89,7 +102,7 @@ Required tools:
 | SPIR-V validator | `spirv-val` next to the shader compiler, otherwise `spirv-val` | `RT_SPIRV_VAL` |
 | C++ compiler | `g++` | `CXX` |
 
-Builds are cached in `RT_HOME/build/<key>` and reused when the executable and its `complete` marker exist. The key covers the specification fingerprint, every file in `ray_tracing/native`, and whether the installed glslang supports vector decode.
+Builds are cached in `RT_HOME/build/<key>`. A cached build is reused when the executable exists and its `complete` marker matches the key. The key covers the generated model configuration, native sources, the build script, and glslang's vector-decode support.
 
 ## Environment
 
