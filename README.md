@@ -121,6 +121,27 @@ rt-chat --attention-backend rt_geometry --mlp-backend rt_geometry
 
 `--activate` sets the machine-default model; `RT_MODEL` points to a model directory and `RT_HOME` to the local asset and build-cache directory. Native builds are reused by model spec and source fingerprint. The default generation budget is **65536 tokens**.
 
+## NVFP4 benchmark
+
+Both backends used the same compiled QwenPaw-Flash-9B NVFP4 model and prompt on a GeForce RTX 5060 Ti with NVIDIA driver 621.47. Each request prefilled 24 tokens and generated 16 with caching disabled. The table reports the median of three warm replays after the initial request. Request throughput covers prefill and generation.
+
+| Metric | `rt_geometry` attention and MLP | `standard` attention and MLP |
+|---|---:|---:|
+| GPU prefill (ms) | 232.99 | 115.51 |
+| GPU decode (token/s) | 46.81 | 9.05 |
+| Request throughput (token/s) | 26.71 | 8.45 |
+
+Each backend returned the same sequence on all its runs. The two sequences matched for the first three generated tokens, then diverged at token four (`98435` for `rt_geometry`, `96050` for `standard`).
+
+Point `--asset` to the compiled NVFP4 model. Repeat with `$backend` set to `standard` for the comparison.
+
+```powershell
+$backend = "rt_geometry"
+rt-chat --asset "path/to/compiled-nvfp4/optical_model.bin" --attention-backend $backend --mlp-backend $backend `
+    --capacity 512 --prefill-batch 512 --prefill-matrix-rows 8 --batch 16 --max-tokens 16 `
+    --no-cache --no-stream --no-live --no-log --json --benchmark 3 --prompt "用三句话解释为什么三角形求交可以代替乘法。"
+```
+
 ## Historical Q4_K / Q6_K measurements
 
 The first table was published in `5af3e3f` for the 9B Q4_K / Q6_K model on an RTX 5060 Ti and carried forward in `d8e86c2`. These runs predate the NVFP4 `rt_geometry` implementation. Plain generation measures GPU decode. Tree replay streams an already verified reply from the cache.
