@@ -1,4 +1,5 @@
 #include "resident_dimensions.glsl"
+#include "../src/rt_geometry_layout.hpp"
 #extension GL_EXT_ray_query : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x=128,local_size_x_id=4) in;
@@ -65,7 +66,10 @@ uint blockBase(){return 32u+(cfg.layer%parameters[1])*64u;}
 uint absolute(uint row){return cfg.mode==0u?row:cfg.mode==1u?cfg.position:cfg.position+row;}
 uint keySlot(uint row){return parameters[blockBase()+41u]*cfg.capacity+absolute(row)%cfg.capacity;}
 uint scalarCacheOffset(){return 11u+cfg.capacity;}
-uint chunkIndex(uint layer,uint bank,uint segment){uint n=(cfg.capacity+15u)/16u;return parameters[32u+layer*64u+41u]*n+segment;}
+vec3 historyRayOrigin(vec3 origin,vec3 direction,uint relative){
+    origin.xy+=direction.xy*(RT_HISTORY_PLANE_STEP*float(relative)/direction.z);
+    return origin-vec3(4.0*float(cfg.layer),0.0,0.5*RT_HISTORY_PLANE_STEP);
+}
 uint lensIndex(uint layer,uint bank){return cfg.padding0==1u?(bank/8u)*(cfg.depth+1u)*8u+layer*8u+(bank%8u):layer==cfg.depth?RT_FULL_COUNT:parameters[32u+layer*64u+41u];}
 uint rayStride(){return cfg.padding0==1u?4u:1u;}
 float tokenEmbedding(uint word,uint axis);

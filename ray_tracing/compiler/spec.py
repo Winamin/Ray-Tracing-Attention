@@ -5,6 +5,8 @@ import json
 import math
 from pathlib import Path
 
+from .formats import HISTORY_MICRO_SEGMENT, NVFP4, NVFP4_BLOCK_COLUMNS, NVFP4_BLOCK_WORDS, NVFP4_TILED, NVFP4_TILE_ROWS
+
 
 @dataclass(frozen=True)
 class ModelSpec:
@@ -38,6 +40,8 @@ class ModelSpec:
     def kv_width(self): return self.kv_heads * self.attention_head_dim
     @property
     def state_width(self): return self.state_heads * self.state_head_dim
+    @property
+    def state_key_width(self): return self.state_key_heads * self.state_head_dim
     @property
     def working_width(self): return max(self.query_width, self.state_width)
     @property
@@ -76,7 +80,7 @@ class ModelSpec:
     def defines(self):
         return {'RT_HIDDEN_SIZE':self.hidden_size,'RT_LAYER_COUNT':self.depth,
             'RT_MIDDLE_SIZE':self.middle_size,'RT_VOCABULARY_SIZE':self.vocabulary_size,
-            'RT_STATE_HEADS':self.state_heads,'RT_STATE_KEY_HEADS':self.state_key_heads,
+            'RT_STATE_HEADS':self.state_heads,'RT_STATE_KEY_HEADS':self.state_key_heads,'RT_STATE_KEY_WIDTH':self.state_key_width,
             'RT_GQA_WIDTH':self.kv_width,'RT_ATTENTION_HEADS':self.attention_heads,
             'RT_ATTENTION_HEAD_DIM':self.attention_head_dim,'RT_ROTARY_DIM':self.rotary_dim,
             'RT_ATTENTION_INVERSE_SCALE':f'{1.0/math.sqrt(self.attention_head_dim):.9g}',
@@ -84,7 +88,11 @@ class ModelSpec:
             'RT_WORKING_WIDTH':self.working_width,'RT_FF_STRIDE':self.feed_forward_stride,
             'RT_FULL_COUNT':len(self.full_layers),'RT_RECURRENT_COUNT':len(self.recurrent_layers),
             'RT_ROPE_THETA':f'{self.rope_theta:.1f}','RT_NORM_EPSILON':f'{self.norm_epsilon:.9g}',
-            'RT_ATTENTION_GATE':int(self.attention_gate),'RT_QK_NORM':int(self.qk_norm),'RT_GGUF_Q4':1}
+            'RT_ATTENTION_GATE':int(self.attention_gate),'RT_QK_NORM':int(self.qk_norm),'RT_GGUF_Q4':1,
+            'RT_NVFP4_TYPE':f'{NVFP4}u','RT_NVFP4_TILED_TYPE':f'{NVFP4_TILED}u',
+            'RT_NVFP4_BLOCK_COLUMNS':f'{NVFP4_BLOCK_COLUMNS}u','RT_NVFP4_BLOCK_WORDS':f'{NVFP4_BLOCK_WORDS}u',
+            'RT_NVFP4_TILE_ROWS':f'{NVFP4_TILE_ROWS}u',
+            'RT_HISTORY_MICRO_SEGMENT':f'{HISTORY_MICRO_SEGMENT}u'}
 
 
 def asset_spec(directory):

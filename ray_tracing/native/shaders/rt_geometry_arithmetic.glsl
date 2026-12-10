@@ -61,14 +61,18 @@ float rtScale(float value, int shift) {
     return uintBitsToFloat(sign | rounded);
 }
 
-float rtIntersectionHit(uint operatorId, vec3 origin, vec3 direction, out uint primitive) {
-    primitive = 0u;
+void rtCountArithmeticQuery() {
 #ifdef RT_GEOMETRY_LOCAL_COUNTER
     rtLocalQueries++;
 #else
     uint old = atomicAdd(arithmeticStatus[1], 1u);
     if (old == 0xffffffffu) atomicAdd(arithmeticStatus[2], 1u);
 #endif
+}
+
+float rtIntersectionHit(uint operatorId, vec3 origin, vec3 direction, out uint primitive) {
+    primitive = 0u;
+    rtCountArithmeticQuery();
     rayQueryEXT query;
     uint flags = gl_RayFlagsOpaqueEXT;
     if (operatorId != 3u) flags |= gl_RayFlagsTerminateOnFirstHitEXT;
@@ -82,10 +86,7 @@ float rtIntersectionHit(uint operatorId, vec3 origin, vec3 direction, out uint p
     }
     uint instance=rayQueryGetIntersectionInstanceCustomIndexEXT(query,true);
     primitive=rayQueryGetIntersectionPrimitiveIndexEXT(query,true);
-    if(operatorId==4u) {
-        if((instance>>16u)!=4u||primitive>=512u)return rtInvalid(2u);
-        primitive=(instance&65535u)+primitive/2u;
-    } else if(instance!=operatorId)return rtInvalid(2u);
+    if(instance!=operatorId)return rtInvalid(2u);
     float distance = rayQueryGetIntersectionTEXT(query, true);
     uint bits = floatBitsToUint(distance);
     if ((bits & RT_SIGN) != 0u || (bits & RT_MAGNITUDE) >= RT_INFINITY)
@@ -191,7 +192,7 @@ float rtMultiplyPrepared(float value, RTPreparedMultiplier weight) {
 }
 
 struct RTPreparedPair {
-    uvec2 significand;
+    uvec2 digits;
     ivec2 exponent;
     uvec2 bits;
 };
@@ -206,26 +207,19 @@ RTPreparedPair rtPreparePair(float first,float second) {
     uvec2 significand=uvec2(floatBitsToUint(a.significand),floatBitsToUint(b.significand))&uvec2(0x7fffffu);
     if(magnitude.x!=0u)significand.x|=0x800000u;else significand.x=0u;
     if(magnitude.y!=0u)significand.y|=0x800000u;else significand.y=0u;
-    return RTPreparedPair(significand,ivec2(a.exponent,b.exponent),bits);
+    uvec2 digits=min((significand+uvec2(0x8000u))>>16u,uvec2(255u));
+    return RTPreparedPair(digits,ivec2(a.exponent,b.exponent),bits);
 }
 
-const float RT_PAIR_OFFSET = 0.75;
-float rtPairDigit(uvec2 digits,RTBinaryOperand a,RTBinaryOperand b,ivec2 exponent,
-                  uvec2 signs,out bool used,out int pairExponent) {
-    bool first=digits.x!=0u,second=digits.y!=0u;
-    used=first||second;
-    if(!used){pairExponent=0;return 0.0;}
-    pairExponent=first&&second?max(exponent.x,exponent.y):first?exponent.x:exponent.y;
-    float x=first?rtScale(a.significand,exponent.x-pairExponent-3):0.0;
-    float y=second?rtScale(b.significand,exponent.y-pairExponent-3):0.0;
-    if((signs.x&RT_SIGN)!=0u)x=rtNegate(x);
-    if((signs.y&RT_SIGN)!=0u)y=rtNegate(y);
-    uint code=((first?digits.x:0u)<<8u)|(second?digits.y:0u);
-    uint group=code/256u,local=code%256u,primitive;
-    float distance=rtIntersectionHit(4u,vec3(float(group*4u)+x,y,float(local*8u)),vec3(0.0,0.0,1.0),primitive);
-    if(primitive!=code)return rtInvalid(64u);
-    if(!rtFinite(distance))atomicOr(arithmeticStatus[0],1u<<24);
-    return distance;
+#include "rt_geometry_triangle.glsl"
+
+// Dynamic weights and earlier assets retain their original eight-bit coefficient.
+// Each base-four digit selects one of {0, m, 2m, 3m}.
+float rtDigitProduct(float mantissa, float triple, uint digit) {
+    vec4 multiples = vec4(0.0, mantissa, 2.0 * mantissa, triple);
+    float low = 4.0 * multiples[(digit >> 2u) & 3u] + multiples[digit & 3u];
+    float high = 4.0 * multiples[digit >> 6u] + multiples[(digit >> 4u) & 3u];
+    return 16.0 * high + low;
 }
 
 float rtDotPair(float first,float second,RTPreparedPair weights) {
@@ -234,18 +228,24 @@ float rtDotPair(float first,float second,RTPreparedPair weights) {
     if(any(greaterThanEqual(magnitude,uvec2(RT_INFINITY)))||
        any(greaterThanEqual(weights.bits&uvec2(RT_MAGNITUDE),uvec2(RT_INFINITY))))return rtInvalid(8u|(6u<<20));
     RTBinaryOperand a=rtEncode(first),b=rtEncode(second);
-    uvec2 significand=weights.significand;
-    if(magnitude.x==0u)significand.x=0u;
-    if(magnitude.y==0u)significand.y=0u;
+    uvec2 digits=weights.digits;
+    if(magnitude.x==0u)digits.x=0u;
+    if(magnitude.y==0u)digits.y=0u;
     ivec2 exponent=ivec2(a.exponent,b.exponent)+weights.exponent;
     uvec2 signs=bits^weights.bits;
-    bool used;
-    int pairExponent;
-    uvec2 digits=min((significand+uvec2(0x8000u))>>16u,uvec2(255u));
-    float distance=rtPairDigit(digits,a,b,exponent,signs,used,pairExponent);
-    if(!used)return 0.0;
-    int shift=pairExponent+4;
-    return rtScale(distance,shift)-rtScale(RT_PAIR_OFFSET,shift);
+    if (digits.x == 0u && digits.y == 0u) return 0.0;
+    float m0 = digits.x != 0u ? 0.5 * a.significand : 0.5;
+    float m1 = digits.y != 0u ? 0.5 * b.significand : 0.5;
+    rtCountArithmeticQuery();
+    vec3 triple = rtMantissaTriple(m0, m1, 0.5);
+    vec2 products = vec2(rtDigitProduct(m0, triple.x, digits.x),
+                         rtDigitProduct(m1, triple.y, digits.y));
+    if ((signs.x & RT_SIGN) != 0u) products.x = -products.x;
+    if ((signs.y & RT_SIGN) != 0u) products.y = -products.y;
+    // Align before adding so opposite large terms can cancel before rescaling.
+    int commonExponent = digits.x == 0u ? exponent.y : digits.y == 0u ? exponent.x : max(exponent.x, exponent.y);
+    float sum = rtScale(products.x, exponent.x - commonExponent) + rtScale(products.y, exponent.y - commonExponent);
+    return rtScale(sum, commonExponent - 6);
 }
 
 float rtMultiply(float left, float right) {

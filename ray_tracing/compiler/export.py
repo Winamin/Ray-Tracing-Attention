@@ -5,11 +5,12 @@ import json
 import shutil
 import struct
 import numpy as np
+from .formats import NVFP4, NVFP4_BLOCK_BYTES, NVFP4_BLOCK_COLUMNS, NVFP4_BLOCK_WORDS, NVFP4_TILED, NVFP4_TILE_ROWS
 from .sources import GGUFSource, open_source
 from .partition import CoordinatePartition
 
 STRIDE=64
-FORMATS={0:4,1:2,30:2,12:144/256,14:210/256}
+FORMATS={0:4,1:2,30:2,12:144/256,14:210/256,NVFP4:NVFP4_BLOCK_BYTES/NVFP4_BLOCK_COLUMNS}
 CAST_FP16=False
 CAST_SCOPE='none'
 
@@ -80,13 +81,49 @@ def wants_fp16(kind,name):
 
 def cast_coefficients(raw,code,label,elements,enable=True):
     """Resolve a quantized block stream once at export time and emit F16."""
-    if not (CAST_FP16 and enable) or code not in (12,14):
+    if not (CAST_FP16 and enable) or code not in (12,14,NVFP4):
         return raw,code,label
+    if code==NVFP4:
+        from gguf import GGMLQuantizationType
+        from gguf.quants import dequantize
+        blocks=raw.reshape(-1,NVFP4_BLOCK_BYTES)
+        if len(blocks)*NVFP4_BLOCK_COLUMNS!=elements:raise ValueError('Invalid NVFP4 matrix length')
+        output=np.empty(elements,dtype='<f2')
+        for i in range(0,len(blocks),65536):
+            values=dequantize(blocks[i:i+65536],GGMLQuantizationType.NVFP4).reshape(-1)
+            start=i*NVFP4_BLOCK_COLUMNS
+            output[start:start+values.size]=values
+        return output,1,'F16'
     values=_decode_q4k(raw) if code==12 else _decode_q6k(raw)
     flat=np.ascontiguousarray(values.reshape(-1))
     if flat.size!=elements:
         raise ValueError(f'coefficient decode produced {flat.size} values, expected {elements}')
     return flat.astype('<f2'),1,'F16'
+
+def write_matrix(stream,raw,code,shape,tile=True):
+    """Write NVFP4 as [row tile][64-column block][GGUF word][actual tile row]."""
+    rows,cols=shape
+    column_blocks,remainder=divmod(cols,NVFP4_BLOCK_COLUMNS)
+    if code==NVFP4 and (remainder or raw.nbytes!=rows*column_blocks*NVFP4_BLOCK_BYTES):
+        raise ValueError(f'Invalid NVFP4 coefficient dimensions {shape}')
+    # The descriptor stores the row count only for a short final tile. A matrix
+    # exceeding that field can still use the original GGUF layout.
+    if code!=NVFP4 or not tile or (rows%NVFP4_TILE_ROWS and rows>=1<<21):
+        stream.write(raw)
+        sample=hashlib.sha256(raw[:4096].tobytes()+raw[-4096:].tobytes()).hexdigest()
+        return code,sample
+    words=raw.view('<u4').reshape(rows,column_blocks,NVFP4_BLOCK_WORDS)
+    first=last=b''
+    for start in range(0,rows,NVFP4_TILE_ROWS):
+        packed=np.ascontiguousarray(words[start:start+NVFP4_TILE_ROWS].transpose(1,2,0)).view(np.uint8).reshape(-1)
+        stream.write(packed)
+        if not first:first=packed[:4096].tobytes()
+        last=(last+packed[-4096:].tobytes())[-4096:]
+    return NVFP4_TILED,hashlib.sha256(first+last).hexdigest()
+
+def matrix_metadata(code,rows,mode=0):
+    tail_info=rows if code==NVFP4_TILED and rows%NVFP4_TILE_ROWS else 0
+    return code|(mode<<8)|(tail_info<<11)
 
 def tokenizer(source,destination):
     if not isinstance(source,GGUFSource):
@@ -159,17 +196,25 @@ def export(source,destination,cast_fp16=False,cast_scope='all'):
                 nonlocal matrix_words
                 if name in written:return written[name]
                 raw,code,label=src.packed(prefix+name)
-                raw,code,label=cast_coefficients(raw,code,label,int(np.prod(src.shape(prefix+name))),wants_fp16(kind,name))
-                at=matrix_words-start;raw.tofile(stream);pad=(-raw.nbytes)%4;stream.write(bytes(pad));matrix_words+=(raw.nbytes+pad)//4
-                written[name]=(at,code)
-                sample=np.concatenate((raw[:4096],raw[-4096:]))
-                records.append({'name':prefix+name,'type':label,'shape':list(src.shape(prefix+name)),'bytes':raw.nbytes,'layer_offset_words':at,'sample_sha256':hashlib.sha256(sample.tobytes()).hexdigest()})
+                shape=src.shape(prefix+name)
+                raw,code,label=cast_coefficients(raw,code,label,int(np.prod(shape)),wants_fp16(kind,name))
+                at=matrix_words-start
+                code,sample=write_matrix(stream,raw,code,shape)
+                pad=(-raw.nbytes)%4;stream.write(bytes(pad));matrix_words+=(raw.nbytes+pad)//4
+                written[name]=(at,matrix_metadata(code,shape[0]))
+                records.append({'name':prefix+name,'type':label,'shape':list(shape),'bytes':raw.nbytes,'layer_offset_words':at,'sample_sha256':sample})
+                if code==NVFP4_TILED:records[-1]['layout']='nvfp4_tile128'
                 return written[name]
             def descriptor(index,name,mode=0,offset_rows=0):
-                at,code=packed(name);row_bytes=int(d*FORMATS[code])
+                at,metadata=packed(name);code=metadata&255
+                rows,cols=src.shape(prefix+name)
+                if code==NVFP4_TILED and offset_rows%NVFP4_TILE_ROWS:
+                    raise ValueError('NVFP4 projection offsets must begin at a row tile')
+                row_bytes=int(cols*FORMATS[NVFP4 if code==NVFP4_TILED else code])
                 if offset_rows*row_bytes%4:raise ValueError('Projection offset needs word alignment')
                 offset=base+32 if index==8 else base+9+index*2
-                header[offset]=at+offset_rows*row_bytes//4;header[offset+1]=code|(mode<<8)
+                header[offset]=at+offset_rows*row_bytes//4
+                header[offset+1]=matrix_metadata(code,rows-offset_rows,mode)
             header[base]=add(src.norm(prefix+'attn_norm.weight'));header[base+1]=add(src.norm(prefix+'post_attention_norm.weight'))
             header[base+5]=add(np.zeros(8))
             if kind=='full':
@@ -185,7 +230,7 @@ def export(source,destination,cast_fp16=False,cast_scope='all'):
                     header[base+field]=add(np.tile(norm,spec.attention_heads))
                 header[base+23]=spec.attention_heads;header[base+29]=spec.rotary_dim
             else:
-                key=spec.state_key_heads*128;s=spec.state_width
+                key=spec.state_key_width;s=spec.state_width
                 descriptor(0,'attn_qkv.weight',5);descriptor(1,'attn_qkv.weight',5,key);descriptor(8,'attn_qkv.weight',0,2*key)
                 descriptor(2,'ssm_out.weight');descriptor(6,'attn_gate.weight')
                 conv=src.floating(prefix+'ssm_conv1d.weight').reshape(2*key+s,4)
@@ -218,10 +263,13 @@ def export(source,destination,cast_fp16=False,cast_scope='all'):
                 raw,code,label=src.packed(name)
                 raw,code,label=cast_coefficients(raw,code,label,
                     int(np.prod(src.shape(name))),wants_fp16('vocabulary',name))
-                at=basis_words
-                raw.tofile(stream);pad=(-raw.nbytes)%4;stream.write(bytes(pad));basis_words+=(raw.nbytes+pad)//4
-                basis_written[identity]=record=(at,code)
+                at=basis_words;shape=src.shape(name)
+                # A tied embedding also serves every output projection. Share its tiled copy.
+                code,_=write_matrix(stream,raw,code,shape,tile=identity==src.actual('output.weight'))
+                pad=(-raw.nbytes)%4;stream.write(bytes(pad));basis_words+=(raw.nbytes+pad)//4
+                basis_written[identity]=record=(at,matrix_metadata(code,shape[0]))
                 records.append({'name':name,'type':label,'bytes':raw.nbytes,'shape':list(src.shape(name)),'basis_offset_words':int(at)})
+                if code==NVFP4_TILED:records[-1]['layout']='nvfp4_tile128'
             header[kind]=record[1];header[offset]=record[0]
     params=np.concatenate((header,*parts));asset=destination/'optical_model.bin'
     with asset.open('wb') as stream:

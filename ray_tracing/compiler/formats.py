@@ -1,0 +1,9 @@
+"""Asset and geometry layout values shared with the native build."""
+
+NVFP4 = 40
+NVFP4_TILED = NVFP4 | 0x80
+NVFP4_BLOCK_COLUMNS = 64
+NVFP4_BLOCK_WORDS = 9
+NVFP4_BLOCK_BYTES = NVFP4_BLOCK_WORDS * 4
+NVFP4_TILE_ROWS = 128
+HISTORY_MICRO_SEGMENT = 16

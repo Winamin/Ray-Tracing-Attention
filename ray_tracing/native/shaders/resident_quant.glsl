@@ -1,5 +1,38 @@
 uint coefficientWord(uint kind, uint at);
 uint coefficient16(uint kind, uint at);
+const uint NVFP4_ROW_MAJOR = RT_NVFP4_TYPE, NVFP4_TILE128 = RT_NVFP4_TILED_TYPE;
+uint coefficientMode(uint metadata) { return (metadata >> 8u) & 7u; }
+
+// Offsets and wordInRow are in uint32 words. Each 64-column block contains
+// four UE4M3 scales in word 0 and eight E2M1 data words.
+uint nvfp4WordAddress(uint offset, uint metadata, uint row, uint columns, uint wordInRow) {
+    uint rowWords = (columns / RT_NVFP4_BLOCK_COLUMNS) * RT_NVFP4_BLOCK_WORDS;
+    if ((metadata & 255u) == NVFP4_ROW_MAJOR) return offset + row * rowWords + wordInRow;
+    uint tileStart = (row / RT_NVFP4_TILE_ROWS) * RT_NVFP4_TILE_ROWS, totalRows = metadata >> 11u;
+    uint stride = totalRows == 0u ? RT_NVFP4_TILE_ROWS : min(RT_NVFP4_TILE_ROWS, totalRows - tileStart);
+    return offset + tileStart * rowWords + wordInRow * stride + (row - tileStart);
+}
+float nvfp4Scale(uint b) {
+    uint exponent = (b >> 3u) & 15u, mantissa = b & 7u;
+    if (b == 127u) return 0.0;
+    if (exponent == 0u) return float(mantissa) * (1.0 / 512.0);
+    return uintBitsToFloat(((exponent + 120u) << 23u) | (mantissa << 20u));
+}
+uint nvfp4LoadWord(uint kind, uint address) {
+    return kind == 0u ? matrices[cfg.layer].values[address] : basis[address];
+}
+const float nvfp4Levels[16] = float[16](0.0,.5,1.0,1.5,2.0,3.0,4.0,6.0,
+                                        0.0,-.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0);
+// Consecutive codes starting at an even axis occupy neighboring bytes of one word.
+vec2 nvfp4WeightPair(uint kind, uint offset, uint metadata, uint row, uint columns, uint axis) {
+    uint first = (axis / RT_NVFP4_BLOCK_COLUMNS) * RT_NVFP4_BLOCK_WORDS, group = (axis / 16u) & 3u;
+    uint scaleWord = nvfp4LoadWord(kind, nvfp4WordAddress(offset, metadata, row, columns, first));
+    uint word = first + 1u + 2u * group + ((axis >> 2u) & 1u);
+    uint codes = nvfp4LoadWord(kind, nvfp4WordAddress(offset, metadata, row, columns, word));
+    uint shift = (axis & 3u) * 8u + ((axis >> 3u) & 1u) * 4u;
+    float scale = nvfp4Scale((scaleWord >> (8u * group)) & 255u);
+    return scale * vec2(nvfp4Levels[(codes >> shift) & 15u], nvfp4Levels[(codes >> (shift + 8u)) & 15u]);
+}
 // Original GGUF blocks stay packed; only the addressed coefficient is decoded.
 uint coefficientByte(uint kind, uint at) {
     uint word = kind == 0u ? matrices[cfg.layer].values[at / 4u] : kind == 1u ? basis[at / 4u] : keyGeometry[at / 8u][(at / 4u) % 2u];
@@ -40,7 +73,7 @@ uint originalRotaryAxis(uint axis) {
     return axis < RT_ROTARY_DIM ? (axis % 2u) * (RT_ROTARY_DIM / 2u) + axis / 2u : axis;
 }
 float quantizedWeight(uint bufferKind, uint offset, uint metadata, uint row, uint cols, uint axis) {
-    uint type = metadata & 255u, mode = metadata >> 8u;
+    uint type = metadata & 255u, mode = coefficientMode(metadata);
     if(mode == 1u || mode == 2u)
         row = (row / RT_ATTENTION_HEAD_DIM) * (2u * RT_ATTENTION_HEAD_DIM) + (mode == 2u ? RT_ATTENTION_HEAD_DIM : 0u) + originalRotaryAxis(row % RT_ATTENTION_HEAD_DIM);
     else if(mode == 3u)
@@ -48,7 +81,9 @@ float quantizedWeight(uint bufferKind, uint offset, uint metadata, uint row, uin
     else if(mode == 4u)
         axis = (axis / RT_ATTENTION_HEAD_DIM) * RT_ATTENTION_HEAD_DIM + originalRotaryAxis(axis % RT_ATTENTION_HEAD_DIM);
     else if(mode == 5u)
-        row = row % (RT_STATE_KEY_HEADS * 128u);
+        row = row % RT_STATE_KEY_WIDTH;
+    if (type == NVFP4_ROW_MAJOR || type == NVFP4_TILE128)
+        return nvfp4WeightPair(bufferKind, offset, metadata, row, cols, axis & ~1u)[axis & 1u];
     uint linear = row * cols + axis, bytes = type == 12u ? 144u : 210u;
     if(type != 12u && type != 14u)
         return ggufValue(bufferKind, offset * 4u, type, linear);
@@ -81,7 +116,7 @@ struct QuantizedOctet {
 QuantizedOctet quantizedOctet(uint kind, uint offset, uint metadata, uint row, uint cols, uint block, uint thread) {
     if(coefficientFormat != 0xffffffffu)
         metadata = coefficientFormat;
-    uint type = metadata & 255u, mode = metadata >> 8u;
+    uint type = metadata & 255u, mode = coefficientMode(metadata);
     uint first = type == 12u ? (thread / 8u) * 64u + (thread % 8u) * 4u : (thread / 16u) * 128u + (thread % 16u) * 4u;
     uint second = first + (type == 12u ? 32u : 64u);
     QuantizedOctet result;
@@ -98,7 +133,7 @@ QuantizedOctet quantizedOctet(uint kind, uint offset, uint metadata, uint row, u
     else if(mode == 3u)
         row = (row / RT_ATTENTION_HEAD_DIM) * RT_ATTENTION_HEAD_DIM + originalRotaryAxis(row % RT_ATTENTION_HEAD_DIM);
     else if(mode == 5u)
-        row = row % (RT_STATE_KEY_HEADS * 128u);
+        row = row % RT_STATE_KEY_WIDTH;
     uint at = offset * 4u + (row * (cols / 256u) + block) * (type == 12u ? 144u : 210u);
     if(type == 12u) {
         vec2 header = unpackHalf2x16(coefficientWord(kind, at));
@@ -164,15 +199,17 @@ vec2 ggufPair(uint kind, uint at, uint type, uint index) {
 vec2 packedTransfer(uint kind, uint offset, uint metadata, uint row, uint cols, uint pair) {
     if(coefficientFormat != 0xffffffffu)
         metadata = coefficientFormat;
-    uint type = metadata & 255u, mode = metadata >> 8u, axis = pair * 2u;
-    if(type != 12u && type != 14u || mode == 4u && axis % RT_ATTENTION_HEAD_DIM < RT_ROTARY_DIM)
+    uint type = metadata & 255u, mode = coefficientMode(metadata), axis = pair * 2u;
+    bool nvfp4 = type == NVFP4_ROW_MAJOR || type == NVFP4_TILE128;
+    if((!nvfp4 && type != 12u && type != 14u) || (mode == 4u && axis % RT_ATTENTION_HEAD_DIM < RT_ROTARY_DIM))
         return vec2(quantizedWeight(kind, offset, metadata, row, cols, axis), quantizedWeight(kind, offset, metadata, row, cols, axis + 1u));
     if(mode == 1u || mode == 2u)
         row = (row / RT_ATTENTION_HEAD_DIM) * (2u * RT_ATTENTION_HEAD_DIM) + (mode == 2u ? RT_ATTENTION_HEAD_DIM : 0u) + originalRotaryAxis(row % RT_ATTENTION_HEAD_DIM);
     else if(mode == 3u)
         row = (row / RT_ATTENTION_HEAD_DIM) * RT_ATTENTION_HEAD_DIM + originalRotaryAxis(row % RT_ATTENTION_HEAD_DIM);
     else if(mode == 5u)
-        row = row % (RT_STATE_KEY_HEADS * 128u);
+        row = row % RT_STATE_KEY_WIDTH;
+    if (nvfp4) return nvfp4WeightPair(kind, offset, metadata, row, cols, axis);
     uint linear = row * cols + axis;
     return ggufPair(kind, offset * 4u + (linear / 256u) * (type == 12u ? 144u : 210u), type, linear % 256u);
 }

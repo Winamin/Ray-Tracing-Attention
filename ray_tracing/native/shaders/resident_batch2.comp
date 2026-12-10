@@ -30,20 +30,28 @@ uint channelBlock(){return (gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x
 uint tokenBlock(){return (gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x)%gl_NumWorkGroups.y;}
 uint matrixKind(uint channel){return operation==28u?3u:operation==33u?4u:projectionKind;}
 uint localChannel(uint channel,uint kind){return channel;}
-layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer DecodeQ4 {uint raw[36];};
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer DecodeQ4 {uint raw[36];};
 layout(buffer_reference,std430,buffer_reference_align=2) readonly buffer DecodeQ6 {uint16_t raw[105];};
 layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer DecodeFloat {float raw[256];};
 layout(buffer_reference,std430,buffer_reference_align=2) readonly buffer DecodeHalf {uint16_t raw[256];};
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer DecodeNVFP4 {
+    uint raw[(256u / RT_NVFP4_BLOCK_COLUMNS) * RT_NVFP4_BLOCK_WORDS];
+};
+uvec4 loadQ4Header(uint at) {
+    if ((at & 3u) == 0u) return coefficientHeaders[cfg.layer].values[at / 4u];
+    return uvec4(matrices[cfg.layer].values[at], matrices[cfg.layer].values[at + 1u],
+                 matrices[cfg.layer].values[at + 2u], matrices[cfg.layer].values[at + 3u]);
+}
 uint weightOffset(){uint base=blockBase(),kind=matrixKind(channelBlock()*BM);return parameters[kind==8u?base+32u:base+9u+kind*2u];}
 uint weightMetadata(){uint base=blockBase(),kind=matrixKind(channelBlock()*BM);uint metadata=parameters[kind==8u?base+33u:base+10u+kind*2u];return coefficientFormat==0xffffffffu?metadata:coefficientFormat;}
 uint matrixColumns(){uint kind=matrixKind(channelBlock()*BM);return kind==2u?(parameters[blockBase()+26u]==1u?Q:S):kind==4u?FEATURE_WIDTH:D;}
 uint sourceWeightRow(uint row){
-    uint mode=weightMetadata()>>8u;
+    uint mode=coefficientMode(weightMetadata());
     if(mode==1u||mode==2u)return (row/RT_ATTENTION_HEAD_DIM)*(2u*RT_ATTENTION_HEAD_DIM)+(mode==2u?RT_ATTENTION_HEAD_DIM:0u)+originalRotaryAxis(row%RT_ATTENTION_HEAD_DIM);
     if(mode==3u)return (row/RT_ATTENTION_HEAD_DIM)*RT_ATTENTION_HEAD_DIM+originalRotaryAxis(row%RT_ATTENTION_HEAD_DIM);
     return row;
 }
-float mappedWeight(uint row,uint axis){uint kind=matrixKind(channelBlock()*BM);uint metadata=weightMetadata();if((metadata>>8u)==4u)metadata&=255u;return quantizedWeight(0u,weightOffset(),metadata,row,matrixColumns(),axis);}
+float mappedWeight(uint row,uint axis){uint metadata=weightMetadata();if(coefficientMode(metadata)==4u)metadata&=~(7u<<8u);return quantizedWeight(0u,weightOffset(),metadata,row,matrixColumns(),axis);}
 float16_t decodeQ4(const in DecodeQ4 block,const in uint bc[2],const in uint ci[2]){
     uint metadata=weightMetadata(),i=ci[1];
     DecodeQ4 source=DecodeQ4(uint64_t(block)+uint64_t(int64_t(sourceWeightRow(bc[0]))-int64_t(bc[0]))*uint64_t(matrixColumns()/256u*144u));
@@ -65,6 +73,13 @@ float16_t decodeFloat(const in DecodeFloat block,const in uint bc[2],const in ui
 }
 float16_t decodeHalf(const in DecodeHalf block,const in uint bc[2],const in uint ci[2]){
     return float16_t(mappedWeight(bc[0],bc[1]*256u+ci[1]));
+}
+float16_t decodeNVFP4(const in DecodeNVFP4 block,const in uint bc[2],const in uint ci[2]){
+    return float16_t(mappedWeight(bc[0],bc[1]*256u+ci[1]));
+}
+f16vec4 decodeNVFP4Vector(const in DecodeNVFP4 block,const in uint bc[2],const in uint ci[2]){
+    uint axis=bc[1]*256u+ci[1];
+    return f16vec4(mappedWeight(bc[0],axis),mappedWeight(bc[0],axis+1u),mappedWeight(bc[0],axis+2u),mappedWeight(bc[0],axis+3u));
 }
 f16vec4 decodeQ4Vector(const in DecodeQ4 block,const in uint bc[2],const in uint ci[2]){
     uint m=weightMetadata(),i=ci[1],mode=m>>8u;
@@ -101,11 +116,22 @@ float16_t decodeUpFloat(const in DecodeFloat block,const in uint bc[2],const in 
 f16vec4 decodeUpFloatVector(const in DecodeFloat block,const in uint bc[2],const in uint ci[2]){uint i=bc[1]*256u+ci[1];return f16vec4(upWeight(bc[0],i),upWeight(bc[0],i+1u),upWeight(bc[0],i+2u),upWeight(bc[0],i+3u));}
 float16_t decodeUpHalf(const in DecodeHalf block,const in uint bc[2],const in uint ci[2]){return float16_t(upWeight(bc[0],bc[1]*256u+ci[1]));}
 f16vec4 decodeUpHalfVector(const in DecodeHalf block,const in uint bc[2],const in uint ci[2]){uint i=bc[1]*256u+ci[1];return f16vec4(upWeight(bc[0],i),upWeight(bc[0],i+1u),upWeight(bc[0],i+2u),upWeight(bc[0],i+3u));}
+float16_t decodeUpNVFP4(const in DecodeNVFP4 block,const in uint bc[2],const in uint ci[2]){
+    return float16_t(upWeight(bc[0],bc[1]*256u+ci[1]));
+}
+f16vec4 decodeUpNVFP4Vector(const in DecodeNVFP4 block,const in uint bc[2],const in uint ci[2]){
+    uint axis=bc[1]*256u+ci[1];
+    return f16vec4(upWeight(bc[0],axis),upWeight(bc[0],axis+1u),upWeight(bc[0],axis+2u),upWeight(bc[0],axis+3u));
+}
 #if RT_VECTOR_DECODE
+#define DECODE_NVFP4 decodeNVFP4,decodeNVFP4Vector
+#define DECODE_UpNVFP4 decodeUpNVFP4,decodeUpNVFP4Vector
 #define DECODE_UpQ4 decodeUpQ4,decodeUpQ4Vector
 #define DECODE_UpFloat decodeUpFloat,decodeUpFloatVector
 #define DECODE_UpHalf decodeUpHalf,decodeUpHalfVector
 #else
+#define DECODE_NVFP4 decodeNVFP4
+#define DECODE_UpNVFP4 decodeUpNVFP4
 #define DECODE_UpQ4 decodeUpQ4
 #define DECODE_UpFloat decodeUpFloat
 #define DECODE_UpHalf decodeUpHalf
@@ -142,7 +168,7 @@ void main(){
     uint base=blockBase(),kind=matrixKind(firstChannel);
     bool full=parameters[base+26u]==1u;
     uint cols=matrixColumns(),weight=weightOffset(),metadata=weightMetadata();
-    uint qw=full?Q:RT_STATE_KEY_HEADS*128u,kw=full?RT_GQA_WIDTH:RT_STATE_KEY_HEADS*128u;
+    uint qw=full?Q:RT_STATE_KEY_WIDTH,kw=full?RT_GQA_WIDTH:RT_STATE_KEY_WIDTH;
     if(operation==28u&&firstChannel==0u){
         for(uint r=lane;r<BN;r+=gl_WorkGroupSize.x)if(firstRow+r<cfg.rows)
             featureWork[featureBase(firstRow+r)]=FEATURE_WIDTH;
@@ -150,10 +176,10 @@ void main(){
             atomicAdd(featureWork[featureGlobal()+8u],count*FEATURE_WIDTH);atomicAdd(featureWork[featureGlobal()+9u],count*FEATURE_WIDTH);}
     }
     uint outputWidth=operation==28u?FEATURE_WIDTH:operation==33u?D:projectionKind!=5u?D:
-        (full?Q+RT_GQA_WIDTH+uint(RT_ATTENTION_GATE)*Q+RT_GQA_WIDTH:2u*RT_STATE_KEY_HEADS*128u+2u*S);
+        (full?Q+RT_GQA_WIDTH+uint(RT_ATTENTION_GATE)*Q+RT_GQA_WIDTH:2u*RT_STATE_KEY_WIDTH+2u*S);
     tensorLayoutNV<2> aLayout=createTensorLayoutNV(2);
     uint firstWeightRow=localChannel(firstChannel,kind);
-    uint weightRows=kind==0u?(full?Q:RT_STATE_KEY_HEADS*128u):kind==1u||kind==8u?(full?RT_GQA_WIDTH:kind==1u?RT_STATE_KEY_HEADS*128u:S):kind==6u?(full?Q:S):outputWidth;
+    uint weightRows=kind==0u?(full?Q:RT_STATE_KEY_WIDTH):kind==1u||kind==8u?(full?RT_GQA_WIDTH:kind==1u?RT_STATE_KEY_WIDTH:S):kind==6u?(full?Q:S):outputWidth;
     aLayout=setTensorLayoutBlockSizeNV(aLayout,1,256);aLayout=setTensorLayoutDimensionNV(aLayout,weightRows,cols);aLayout=setTensorLayoutStrideNV(aLayout,cols/256u,1);
     tensorLayoutNV<2> bLayout=createTensorLayoutNV(2);
     bLayout=setTensorLayoutDimensionNV(bLayout,cfg.rows,cols);bLayout=setTensorLayoutStrideNV(bLayout,cols,1);
@@ -163,8 +189,8 @@ void main(){
     uint upWeightOffset=parameters[blockBase()+19u],upType=upMetadata()&255u;
     uint localRow=lane/(gl_WorkGroupSize.x/BM),firstGroup=(lane%(gl_WorkGroupSize.x/BM))*(8u/(gl_WorkGroupSize.x/BM));
     uint headerBase=weight+sourceWeightRow(firstWeightRow+localRow)*(cols/256u)*36u;
-    uvec4 header=uvec4(0u);if((metadata&255u)==12u)header=coefficientHeaders[cfg.layer].values[headerBase/4u];
-    uint upHeaderBase=upWeightOffset+(firstWeightRow+localRow)*(cols/256u)*36u;uvec4 upHeader=uvec4(0u);if(operation==28u&&upType==12u)upHeader=coefficientHeaders[cfg.layer].values[upHeaderBase/4u];
+    uvec4 header=uvec4(0u);if((metadata&255u)==12u)header=loadQ4Header(headerBase);
+    uint upHeaderBase=upWeightOffset+(firstWeightRow+localRow)*(cols/256u)*36u;uvec4 upHeader=uvec4(0u);if(operation==28u&&upType==12u)upHeader=loadQ4Header(upHeaderBase);
     for(uint block=0u;block<cols;block+=256u){
       if((metadata&255u)==12u){
         barrier();
@@ -174,14 +200,14 @@ void main(){
           else{uint j=group-4u,mix=header.w>>(j*8u);sc=(mix&15u)|(((header.y>>(j*8u+6u))&3u)<<4u);mn=((mix>>4u)&15u)|(((header.z>>(j*8u+6u))&3u)<<4u);}
           vec2 d=unpackHalf2x16(header.x);blockScales[group*(BM+2u)+localRow]=d*vec2(sc,mn);
         }barrier();
-        if(block+256u<cols)header=coefficientHeaders[cfg.layer].values[headerBase/4u+(block/256u+1u)*9u];
+        if(block+256u<cols)header=loadQ4Header(headerBase+(block/256u+1u)*36u);
       }
       if(operation==28u&&upType==12u){
         barrier();[[unroll]] for(uint g=0u;g<8u/(gl_WorkGroupSize.x/BM);g++){
           uint group=firstGroup+g,sc,mn;if(group<4u){sc=(upHeader.y>>(group*8u))&63u;mn=(upHeader.z>>(group*8u))&63u;}
           else{uint j=group-4u,mix=upHeader.w>>(j*8u);sc=(mix&15u)|(((upHeader.y>>(j*8u+6u))&3u)<<4u);mn=((mix>>4u)&15u)|(((upHeader.z>>(j*8u+6u))&3u)<<4u);}
           vec2 d=unpackHalf2x16(upHeader.x);upScales[group*(BM+2u)+localRow]=d*vec2(sc,mn);
-        }barrier();if(block+256u<cols)upHeader=coefficientHeaders[cfg.layer].values[upHeaderBase/4u+(block/256u+1u)*9u];
+        }barrier();if(block+256u<cols)upHeader=loadQ4Header(upHeaderBase+(block/256u+1u)*36u);
       }
       [[unroll]] for(uint part=0u;part<256u;part+=BK){uint k=block+part;
         coopmat<float16_t,gl_ScopeWorkgroup,BM,BK,gl_MatrixUseA> a;
@@ -189,6 +215,7 @@ void main(){
         if((metadata&255u)==12u)coopMatLoadTensorNV(a,matrices[cfg.layer].values,weight,sliceTensorLayoutNV(aLayout,firstWeightRow,BM,k,BK),DECODE_Q4);
         else if((metadata&255u)==14u)coopMatLoadTensorNV(a,matrices[cfg.layer].values,weight,sliceTensorLayoutNV(aLayout,firstWeightRow,BM,k,BK),DECODE_Q6);
         else if((metadata&255u)==0u)coopMatLoadTensorNV(a,matrices[cfg.layer].values,weight,sliceTensorLayoutNV(aLayout,firstWeightRow,BM,k,BK),DECODE_Float);
+        else if((metadata&255u)==NVFP4_TILE128||(metadata&255u)==NVFP4_ROW_MAJOR)coopMatLoadTensorNV(a,matrices[cfg.layer].values,weight,sliceTensorLayoutNV(aLayout,firstWeightRow,BM,k,BK),DECODE_NVFP4);
         else coopMatLoadTensorNV(a,matrices[cfg.layer].values,weight,sliceTensorLayoutNV(aLayout,firstWeightRow,BM,k,BK),DECODE_Half);
         coopMatLoadTensorNV(b,matrixInput,0,sliceTensorLayoutNV(bLayout,firstRow,BN,k,BK),transpose);
         sum=coopMatMulAdd(a,b,sum);
@@ -197,6 +224,7 @@ void main(){
           if(upType==12u)coopMatLoadTensorNV(upWeights,matrices[cfg.layer].values,upWeightOffset,sliceTensorLayoutNV(aLayout,firstWeightRow,BM,k,BK),DECODE_UpQ4);
           else if(upType==14u)coopMatLoadTensorNV(upWeights,matrices[cfg.layer].values,upWeightOffset,sliceTensorLayoutNV(aLayout,firstWeightRow,BM,k,BK),DECODE_Q6);
           else if(upType==0u)coopMatLoadTensorNV(upWeights,matrices[cfg.layer].values,upWeightOffset,sliceTensorLayoutNV(aLayout,firstWeightRow,BM,k,BK),DECODE_UpFloat);
+          else if(upType==NVFP4_TILE128||upType==NVFP4_ROW_MAJOR)coopMatLoadTensorNV(upWeights,matrices[cfg.layer].values,upWeightOffset,sliceTensorLayoutNV(aLayout,firstWeightRow,BM,k,BK),DECODE_UpNVFP4);
           else coopMatLoadTensorNV(upWeights,matrices[cfg.layer].values,upWeightOffset,sliceTensorLayoutNV(aLayout,firstWeightRow,BM,k,BK),DECODE_UpHalf);
           upSum=coopMatMulAdd(upWeights,b,upSum);
         }

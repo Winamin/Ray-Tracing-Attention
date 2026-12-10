@@ -8,7 +8,6 @@ layout(constant_id=1) const uint wordRayBatch=32u;
 shared vec3 wordOrigin,wordDirection;
 shared uint wordLensValid;
 void startLens(uint bank,vec3 o,vec3 d){uint mask=1u<<(bank%8u);switch(bank/8u){case 0u:rayQueryInitializeEXT(ray,lensAS[0],gl_RayFlagsOpaqueEXT,mask,o,.00001,d,8.0);break;case 1u:rayQueryInitializeEXT(ray,lensAS[1],gl_RayFlagsOpaqueEXT,mask,o,.00001,d,8.0);break;case 2u:rayQueryInitializeEXT(ray,lensAS[2],gl_RayFlagsOpaqueEXT,mask,o,.00001,d,8.0);break;default:rayQueryInitializeEXT(ray,lensAS[3],gl_RayFlagsOpaqueEXT,mask,o,.00001,d,8.0);}}
-void startHistory(uint bank,vec3 o,vec3 d,float far){uint mask=1u<<(bank%8u),flags=gl_RayFlagsNoOpaqueEXT|gl_RayFlagsCullBackFacingTrianglesEXT;switch(bank/8u){case 0u:rayQueryInitializeEXT(ray,historyAS[0],flags,mask,o,.00001,d,far);break;case 1u:rayQueryInitializeEXT(ray,historyAS[1],flags,mask,o,.00001,d,far);break;case 2u:rayQueryInitializeEXT(ray,historyAS[2],flags,mask,o,.00001,d,far);break;default:rayQueryInitializeEXT(ray,historyAS[3],flags,mask,o,.00001,d,far);}}
 void startWord(vec3 o,vec3 d){rayQueryInitializeEXT(ray,wordAS[0],gl_RayFlagsNoOpaqueEXT|gl_RayFlagsCullBackFacingTrianglesEXT,255u,o,.00001,d,8.0);}
 vec3 lensPoint(uint at){return vec3(lensVertices[at],lensVertices[at+1u],lensVertices[at+2u]);}
 bool throughLens(uint bank,uint domain,vec4 emission,out vec3 o,out vec3 d,out float total,out uvec2 receipt){
@@ -27,25 +26,25 @@ float scalarValue(uint bits){vec2 cell=2.0*vec2(bits%256u,bits/256u);rayQueryIni
 }
 void main(){
     if(stopped())return;uint lane=gl_LocalInvocationID.x,job=gl_WorkGroupID.x,row=gl_WorkGroupID.y,base=blockBase();
-    if(operation==0u){if(lane>=8u)return;uint segmentCount=(cfg.capacity+15u)/16u,query=(job+gl_WorkGroupID.y*65535u)*8u+lane;if(query>=cfg.rows*segmentCount)return;
-        row=query/segmentCount;uint segment=query%segmentCount,at=row*(cfg.capacity+1u),time=absolute(row),available=min(time+1u,cfg.capacity),first=segment*16u;if(first>=available)return;
+    if(operation==0u){if(lane>=8u)return;uint segmentCount=(cfg.capacity+RT_HISTORY_MICRO_SEGMENT-1u)/RT_HISTORY_MICRO_SEGMENT,query=(job+gl_WorkGroupID.y*65535u)*8u+lane;if(query>=cfg.rows*segmentCount)return;
+        row=query/segmentCount;uint segment=query%segmentCount,at=row*(cfg.capacity+1u),time=absolute(row),available=min(time+1u,cfg.capacity),first=segment*RT_HISTORY_MICRO_SEGMENT;if(first>=available)return;
         vec4 emission=rays[row*rayStride()];vec3 o,d;float total;uvec2 lens;
         if(!throughLens(0u,cfg.layer,emission,o,d,total,lens)){atomicOr(control[3],1u);return;}
-        o.z-=4.0*float(time)+2.0;o+=d*(4.0*float(first)/d.z);
-        uint segmentSize=min(16u,available-first);
+        uint segmentSize=min(RT_HISTORY_MICRO_SEGMENT,available-first);
         beginPathScoreTraversal(row);
-        startHistory(0u,o,d,4.0*float(segmentSize)/d.z);uint count=0u,seen=0u;
+        rayQueryInitializeEXT(ray,historyAS[0],gl_RayFlagsNoOpaqueEXT|gl_RayFlagsCullBackFacingTrianglesEXT,
+            1u,historyRayOrigin(o,d,first),.00001,d,RT_HISTORY_PLANE_STEP*float(segmentSize)/d.z);
+        uint count=0u,seen=0u;
         while(rayQueryProceedEXT(ray)){
             if(rayQueryGetIntersectionTypeEXT(ray,false)!=gl_RayQueryCandidateIntersectionTriangleEXT)continue;
-            uint primitive=rayQueryGetIntersectionPrimitiveIndexEXT(ray,false),instance=rayQueryGetIntersectionInstanceCustomIndexEXT(ray,false),slot=(instance&RT_SLOT_MASK)+primitive/2u;
-            if(primitive>=32u||slot>=cfg.capacity){atomicOr(control[3],2u);return;}
-            uint global=(parameters[base+41u])*cfg.capacity+slot,age=slots[global].x;
-            if(age>time||time-age>=cfg.capacity||slot!=age%cfg.capacity){atomicOr(control[3],4u);return;}
-            uint relative=time-age;
-            if(relative<first||relative>=first+segmentSize){atomicOr(control[3],4u);return;}
+            uint offset=rayQueryGetIntersectionPrimitiveIndexEXT(ray,false)/RT_HISTORY_PLANE_TRIANGLES;
+            if(offset>=segmentSize){atomicOr(control[3],2u);return;}
+            uint relative=first+offset,age=time-relative;
+            uint global=parameters[base+41u]*cfg.capacity+age%cfg.capacity;
+            if(slots[global].x!=age){atomicOr(control[3],4u);return;}
             // A quad can expose two triangle candidates. Segment ranges are
             // disjoint; one local bit owns the sole receipt and gap enqueue.
-            uint bit=1u<<(relative-first);if((seen&bit)!=0u)continue;seen|=bit;
+            uint bit=1u<<offset;if((seen&bit)!=0u)continue;seen|=bit;
             hits[at+1u+relative]=global;count++;
             publishPathScores(row,global);
             uint old=atomicOr(slots[global].y,1u);if((old&3u)==0u){uint queue=atomicAdd(control[6],1u);control[8u+queue]=global;}

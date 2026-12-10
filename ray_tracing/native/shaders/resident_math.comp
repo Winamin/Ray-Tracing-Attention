@@ -38,7 +38,7 @@ return;}
         if(emit){norm=inversesqrt(sum128(norm)/float(D)+float(RT_NORM_EPSILON));px=sum128(px);py=sum128(py);if(lane==0u)featureRays[row*featureBanks()]=vec4(chart(vec2(px,py)/sqrt(float(D)),norm),0,0);}return;}
     if(operation==2u){uint requested=projectionKind==0xffffffffu?cfg.index:projectionKind,matrixIndex=requested,channel=job*4u+gl_SubgroupID,thread=gl_SubgroupInvocationID;
         bool full=parameters[base+26u]==1u;
-        uint queryWidth=full?Q:RT_STATE_KEY_HEADS*128u,keyWidth=full?RT_GQA_WIDTH:RT_STATE_KEY_HEADS*128u;
+        uint queryWidth=full?Q:RT_STATE_KEY_WIDTH,keyWidth=full?RT_GQA_WIDTH:RT_STATE_KEY_WIDTH;
         uint currentWidth=full?Q:S,gateWidth=full?(RT_ATTENTION_GATE==1?Q:0u):S,sharedWidth=full?RT_GQA_WIDTH:S;
         uint cols=requested==4u?width:requested==2u?currentWidth:D;
         bool repeatedProjection=!full,sharedProjection=full;
@@ -78,9 +78,7 @@ return;}
         // The upper bits identify this immutable packet occurrence. Existing
         // shared marks preserve the identity when its BLAS is reattached.
         if(pair==0u)slots[slot]=uvec2(absolute(row),cfg.checkpoint==0u?0u:(cfg.checkpoint+row)<<2u);return;}
-    if(operation==6u){row=gl_WorkGroupID.y;uint bank=job;vec2 center=vec2(0),a=vec2(0),extent=vec2(1);float height=0;
-        if(lane==0u){rays[row*rayStride()+bank]=vec4(.125,.25,0,0);}
-        if(lane<6u){vec2 xy=center+corners[lane]*extent;uint slot=absolute(row)%cfg.capacity,instance=chunkIndex(cfg.layer,bank,slot/16u),p=(instance*96u+(slot%16u)*6u+lane)*3u;historyVertices[p]=xy.x;historyVertices[p+1u]=xy.y;historyVertices[p+2u]=-4.0*float(absolute(row));}return;}
+    if(operation==6u){if(lane==0u)rays[row*rayStride()+job]=vec4(.125,.25,0,0);return;}
     if(operation==7u){uint bank=cfg.padding0==1u?job%32u:0u,layer=cfg.padding0==1u?job/32u:job<RT_FULL_COUNT?parameters[32u+job*64u+45u]:cfg.depth,instance=lensIndex(layer,bank),offset=layer==cfg.depth?parameters[7]:parameters[32u+(layer%parameters[1])*64u+5u];if(lane>=12u)return;
         uint p=offset+bank*8u,face=lane/6u;vec2 center=.3*tanh(vec2(pf(p),pf(p+1u)))+vec2(float(layer)*4.0,0),a=.0025*tanh(vec2(pf(p+3u),pf(p+4u)))*(face==0u?1.0:-.75);float z=.5+.1*tanh(pf(p+2u))+float(face)*(.25+.05*tanh(pf(p+5u)));
         vec2 xy=center+2.0*corners[lane%6u];uint v=(instance*12u+lane)*3u;lensVertices[v]=xy.x;lensVertices[v+1u]=xy.y;lensVertices[v+2u]=z-dot(a,xy-center);return;}

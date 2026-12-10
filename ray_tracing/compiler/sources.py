@@ -4,13 +4,26 @@ import json
 import struct
 import numpy as np
 from .spec import ModelSpec
+from .formats import NVFP4
 
 
 class GGUFSource:
     def __init__(self, path):
-        from gguf import GGUFReader
-        self.path=Path(path).resolve();self.reader=GGUFReader(str(self.path),'r')
+        from gguf import GGUFReader, GGMLQuantizationType
+        self.path=Path(path).resolve()
+        try:
+            self.reader=GGUFReader(str(self.path),'r')
+        except ValueError as exc:
+            if not hasattr(GGMLQuantizationType,'NVFP4') and f'{NVFP4} is not a valid' in str(exc):
+                raise ValueError('NVFP4 input requires gguf>=0.19 (install the compiler extra)') from exc
+            raise
         self.tensors={t.name:t for t in self.reader.tensors}
+        self.row_slices={}
+        for name,weight in self.tensors.items():
+            if int(weight.tensor_type)==NVFP4 and name.endswith('.weight'):
+                scale=name.removesuffix('.weight')+'.scale'
+                if scale in self.tensors and not np.all(self.floating(scale)==1.0):
+                    raise ValueError(f'{name}: this graph requires NVFP4 block scales with unit tensor scale')
         arch=self.field('general.architecture')
         if arch not in ('qwen35','qwen3','llama'): raise ValueError(f'Architecture {arch} needs an operator adapter')
         prefix=arch+'.';depth=int(self.field(prefix+'block_count'))
@@ -20,24 +33,63 @@ class GGUFSource:
             raise ValueError('This native graph uses unbiased attention projections and optical SwiGLU')
         heads=int(self.field(prefix+'attention.head_count'));d=int(self.field(prefix+'embedding_length'))
         hd=int(self.field(prefix+'attention.key_length',d//heads))
+        recurrent=self.field(prefix+'attention.recurrent_layers')
+        if recurrent is None:
+            recurrent=[f'blk.{i}.ssm_out.weight' in self.tensors for i in range(depth)]
+        if len(recurrent)!=depth:raise ValueError('Recurrent layer mask does not match block count')
         self.spec=ModelSpec(arch,d,int(self.field(prefix+'feed_forward_length')),len(self.field('tokenizer.ggml.tokens')),
-            tuple('recurrent' if f'blk.{i}.attn_qkv.weight' in self.tensors else 'full' for i in range(depth)),
+            tuple('recurrent' if enabled else 'full' for enabled in recurrent),
             heads,int(self.field(prefix+'attention.head_count_kv')),hd,int(self.field(prefix+'rope.dimension_count',hd)),
             float(self.field(prefix+'rope.freq_base',10000.0)),float(self.field(prefix+'attention.layer_norm_rms_epsilon',1e-6)),
             arch=='qwen35',f'blk.0.attn_q_norm.weight' in self.tensors or any(k.endswith('attn_q_norm.weight') for k in self.tensors),
             int(self.field(prefix+'ssm.time_step_rank',1)),int(self.field(prefix+'ssm.group_count',1)),int(self.field(prefix+'ssm.state_size',128))).validate()
         self.norm_offset=0.0
+        # A concatenated projection selects whole GGUF rows even for quantized blocks.
+        for layer,kind in enumerate(self.spec.layer_types):
+            prefix=f'blk.{layer}.'
+            if kind=='recurrent':
+                qkv_rows=2*self.spec.state_key_width+self.spec.state_width
+                bindings=[
+                    ('attn_qkv_gate',(('attn_qkv',qkv_rows),('attn_gate',self.spec.state_width))),
+                    ('ssm_beta_alpha',(('ssm_beta',self.spec.state_heads),('ssm_alpha',self.spec.state_heads))),
+                ]
+            else:
+                q_rows=self.spec.query_width*(2 if self.spec.attention_gate else 1)
+                bindings=[('attn_qkv',(('attn_q',q_rows),('attn_k',self.spec.kv_width),('attn_v',self.spec.kv_width)))]
+            for combined,parts in bindings:
+                key=prefix+combined+'.weight'
+                if key not in self.tensors:continue
+                width,total=map(int,self.tensors[key].shape)
+                if width!=d or total!=sum(n for _,n in parts):
+                    raise ValueError(f'{key}: unexpected concatenated projection dimensions {(total,width)}')
+                start=0
+                for part,n in parts:
+                    name=prefix+part+'.weight'
+                    if name in self.tensors:raise ValueError(f'Duplicate separate and combined weights for {name}')
+                    self.row_slices[name]=(key,slice(start,start+n))
+                    start+=n
     def field(self, name, default=None):
         return self.reader.fields[name].contents() if name in self.reader.fields else default
-    def actual(self,name): return 'token_embd.weight' if name=='output.weight' and name not in self.tensors else name
+    def actual(self,name):
+        if name in self.row_slices:return self.row_slices[name][0]
+        return 'token_embd.weight' if name=='output.weight' and name not in self.tensors else name
     def has(self,name): return self.actual(name) in self.tensors
-    def shape(self,name): return tuple(map(int,self.tensors[self.actual(name)].shape[::-1]))
+    def shape(self,name):
+        shape=tuple(map(int,self.tensors[self.actual(name)].shape[::-1]))
+        if name not in self.row_slices:return shape
+        rows=self.row_slices[name][1]
+        return (rows.stop-rows.start,*shape[1:])
+    def _data(self,name):
+        tensor=self.tensors[self.actual(name)]
+        data=tensor.data[self.row_slices[name][1]] if name in self.row_slices else tensor.data
+        return tensor,data
     def packed(self,name):
-        t=self.tensors[self.actual(name)];return np.ascontiguousarray(t.data).view(np.uint8).reshape(-1),int(t.tensor_type),t.tensor_type.name
+        t,data=self._data(name)
+        return np.ascontiguousarray(data).view(np.uint8).reshape(-1),int(t.tensor_type),t.tensor_type.name
     def floating(self,name):
         from gguf.quants import dequantize
-        t=self.tensors[self.actual(name)]
-        return dequantize(t.data,t.tensor_type).reshape(self.shape(name)).astype(np.float32)
+        t,data=self._data(name)
+        return dequantize(data,t.tensor_type).reshape(self.shape(name)).astype(np.float32)
     def norm(self,name): return self.floating(name)
 
 

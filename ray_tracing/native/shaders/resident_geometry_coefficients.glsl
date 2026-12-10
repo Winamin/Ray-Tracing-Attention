@@ -28,20 +28,20 @@ float geometryGGUF(uint kind, uint at, uint type, uint index) {
         }
         uint packed = geometryCoefficientByte(kind, at + 16u + (index / 64u) * 32u + index % 32u);
         uint value = (packed >> ((index % 64u) / 32u * 4u)) & 15u;
-        float scale = rtMultiply(geometryCoefficientHalf(kind, at), float(scaleMinimum.x));
-        float minimum = rtMultiply(geometryCoefficientHalf(kind, at + 2u), float(scaleMinimum.y));
-        return rtSubtract(rtMultiply(scale, float(value)), minimum);
+        // FP16 significands have 11 bits, so both scaled integer products
+        // are exact in FP32. Only the final affine subtraction can round.
+        vec2 block = unpackHalf2x16(geometryCoefficientWord(kind, at));
+        return block.x * float(scaleMinimum.x * value) - block.y * float(scaleMinimum.y);
     }
     uint halfIndex = index / 128u, local = index % 128u;
     uint low = (geometryCoefficientByte(kind, at + halfIndex * 64u + local % 64u) >> ((local / 64u) * 4u)) & 15u;
     uint high = (geometryCoefficientByte(kind, at + 128u + halfIndex * 32u + local % 32u) >> ((local / 32u) * 2u)) & 3u;
     int scale = bitfieldExtract(int(geometryCoefficientByte(kind, at + 192u + index / 16u)), 0, 8);
-    float blockScale = rtMultiply(geometryCoefficientHalf(kind, at + 208u), float(scale));
-    return rtMultiply(blockScale, float(int(low | (high << 4u)) - 32));
+    return geometryCoefficientHalf(kind, at + 208u) * float(scale * (int(low | (high << 4u)) - 32));
 }
 
 float geometryWeight(uint kind, uint offset, uint metadata, uint row, uint columns, uint axis) {
-    uint type = metadata & 255u, mode = metadata >> 8u;
+    uint type = metadata & 255u, mode = coefficientMode(metadata);
     if (mode == 1u || mode == 2u)
         row = (row / RT_ATTENTION_HEAD_DIM) * (2u * RT_ATTENTION_HEAD_DIM)
             + (mode == 2u ? RT_ATTENTION_HEAD_DIM : 0u) + originalRotaryAxis(row % RT_ATTENTION_HEAD_DIM);
@@ -49,7 +49,9 @@ float geometryWeight(uint kind, uint offset, uint metadata, uint row, uint colum
         row = (row / RT_ATTENTION_HEAD_DIM) * RT_ATTENTION_HEAD_DIM + originalRotaryAxis(row % RT_ATTENTION_HEAD_DIM);
     else if (mode == 4u)
         axis = (axis / RT_ATTENTION_HEAD_DIM) * RT_ATTENTION_HEAD_DIM + originalRotaryAxis(axis % RT_ATTENTION_HEAD_DIM);
-    else if (mode == 5u) row %= RT_STATE_KEY_HEADS * 128u;
+    else if (mode == 5u) row %= RT_STATE_KEY_WIDTH;
+    if (type == NVFP4_ROW_MAJOR || type == NVFP4_TILE128)
+        return nvfp4WeightPair(kind, offset, metadata, row, columns, axis & ~1u)[axis & 1u];
     uint linear = row * columns + axis;
     if (type != 12u && type != 14u) return geometryGGUF(kind, offset * 4u, type, linear);
     uint bytes = type == 12u ? 144u : 210u;
@@ -57,7 +59,10 @@ float geometryWeight(uint kind, uint offset, uint metadata, uint row, uint colum
 }
 
 vec2 geometryWeightPair(uint kind,uint offset,uint metadata,uint row,uint columns,uint axis) {
-    if((metadata&0xffffff00u)==1u) {
+    uint type=metadata&255u, mode=coefficientMode(metadata);
+    if ((type==NVFP4_ROW_MAJOR || type==NVFP4_TILE128) && mode==0u && (axis&1u)==0u)
+        return nvfp4WeightPair(kind,offset,metadata,row,columns,axis);
+    if(type==1u && mode==0u && (axis&1u)==0u) {
         uint at=offset*4u+(row*columns+axis)*2u;
         return unpackHalf2x16(geometryCoefficientWord(kind,at));
     }

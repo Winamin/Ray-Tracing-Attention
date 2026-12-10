@@ -1,0 +1,303 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "resident_common.glsl"
+
+layout(set=0, binding=46) uniform accelerationStructureEXT arithmeticAS;
+layout(std430, binding=47) buffer GeometryStatus { uint arithmeticStatus[]; };
+layout(std430, binding=56) buffer GeometryFP4Table { float fp4Table[]; };
+layout(std430, binding=57) buffer GeometryFP4Partials { float fp4Partials[]; };
+// Each workgroup covers one column tile per coordinate in the triangle query.
+shared uint fp4WideTiles[RT_PRODUCT_COORDINATES];
+uint rtLocalQueries = 0u;
+#define RT_GEOMETRY_LOCAL_COUNTER
+#include "rt_geometry_arithmetic.glsl"
+#include "resident_geometry_projection_store.glsl"
+
+struct Projection {
+    uint columns;
+    uint channels;
+    uint weight;
+    uint format;
+    bool full;
+};
+
+Projection projection() {
+    uint base = blockBase();
+    bool full = parameters[base + 26u] == 1u;
+    uint kind = cfg.index;
+    if (kind == 7u) return Projection(D, V, parameters[16], parameters[15], full);
+    uint columns = kind == 4u ? FEATURE_WIDTH : kind == 2u ? (full ? Q : S) : D;
+    uint channels = D;
+    if (kind == 3u || kind == 5u) channels = FEATURE_WIDTH;
+    else if (kind == 0u) channels = full ? Q : RT_STATE_KEY_WIDTH;
+    else if (kind == 1u) channels = full ? RT_GQA_WIDTH : RT_STATE_KEY_WIDTH;
+    else if (kind == 6u) channels = full ? Q : S;
+    else if (kind == 8u) channels = full ? RT_GQA_WIDTH : S;
+    uint descriptor = kind == 8u ? base + 32u : base + 9u + 2u * kind;
+    return Projection(columns, channels, parameters[descriptor], parameters[descriptor + 1u], full);
+}
+
+uint physicalWeightRow(uint mode, uint row) {
+    uint head = row / RT_ATTENTION_HEAD_DIM;
+    uint inHead = row % RT_ATTENTION_HEAD_DIM;
+    if (mode == 1u || mode == 2u) return (2u * head + mode - 1u) * RT_ATTENTION_HEAD_DIM + originalRotaryAxis(inHead);
+    if (mode == 3u) return head * RT_ATTENTION_HEAD_DIM + originalRotaryAxis(inHead);
+    if (mode == 5u) return row % RT_STATE_KEY_WIDTH;
+    return row;
+}
+
+float projectionInput(uint row, uint axis, uint mode) {
+    // A mode-4 matrix stores rotary halves consecutively. Invert its column
+    // permutation once while building the table, so every weight tile is contiguous.
+    if (mode == 4u) {
+        uint within = axis % RT_ATTENTION_HEAD_DIM;
+        if (within < RT_ROTARY_DIM) {
+            uint halfWidth = max(1u, uint(RT_ROTARY_DIM) / 2u);
+            axis = axis - within + 2u * (within % halfWidth) + within / halfWidth;
+        }
+    }
+    if (cfg.index == 2u) return detector[row * A + axis];
+    if (cfg.index == 4u) return feedForward[row * W + axis];
+    if (cfg.index == 7u) return state[row * D + axis];
+    return normalized[row * D + axis];
+}
+
+void buildTable(Projection p, uint token) {
+    uint first = gl_GlobalInvocationID.x * RT_PRODUCT_COORDINATES;
+    uint count = first < p.columns ? min(RT_PRODUCT_COORDINATES, p.columns - first) : 0u;
+    uint localFirst = gl_LocalInvocationIndex * RT_PRODUCT_COORDINATES;
+    if (gl_LocalInvocationIndex < RT_PRODUCT_COORDINATES) fp4WideTiles[gl_LocalInvocationIndex] = 0u;
+    barrier();
+    uint mode = coefficientMode(p.format);
+    vec3 x = vec3(0.0), m = vec3(0.5);
+    ivec3 exponent = ivec3(0);
+    for (uint i = 0u; i < count; ++i) {
+        float v = projectionInput(cfg.checkpoint + token, first + i, mode);
+        x[i] = v;
+        uint magnitude = floatBitsToUint(v) & RT_MAGNITUDE;
+        // Below 2^-125, x/2 may be subnormal. At or above 2^108 use the
+        // range-safe route: 128 * 6 * 448 * 2^108 < 2^127 for every fast tile.
+        if (magnitude != 0u && (magnitude < 0x01000000u || magnitude >= 0x75800000u))
+            atomicOr(fp4WideTiles[(localFirst + i) / RT_NVFP4_COLUMN_TILE], 1u);
+        if (!rtFinite(v)) { rtInvalid(8u); continue; }
+        if (magnitude != 0u) {
+            RTBinaryOperand a = rtEncode(v);
+            m[i] = 0.5 * a.significand;
+            exponent[i] = a.exponent + 1;
+        }
+    }
+    barrier();
+    if (count == 0u) return;
+    rtCountArithmeticQuery();
+    vec3 triple = rtMantissaTriple(m.x, m.y, m.z);
+    for (uint i = 0u; i < count; ++i) {
+        float v = x[i];
+        uint axis = first + i;
+        uint at = (token * p.columns + axis) * 8u;
+        fp4Table[at + 2u] = v;
+        if (fp4WideTiles[(localFirst + i) / RT_NVFP4_COLUMN_TILE] != 0u) {
+            // Wide tiles use only the untouched FP32 input and this marker.
+            if (axis % RT_NVFP4_COLUMN_TILE == 0u) fp4Table[at] = 1.0;
+            continue;
+        }
+        uint bits = floatBitsToUint(v);
+        float three = (bits & RT_MAGNITUDE) == 0u ? v :
+            uintBitsToFloat(floatBitsToUint(rtScale(triple[i], exponent[i])) ^ (bits & RT_SIGN));
+        fp4Table[at + 0u] = 0.0;
+        fp4Table[at + 1u] = v * 0.5;
+        fp4Table[at + 3u] = three * 0.5;
+        fp4Table[at + 4u] = v * 2.0;
+        fp4Table[at + 5u] = three;
+        fp4Table[at + 6u] = v * 4.0;
+        fp4Table[at + 7u] = three * 2.0;
+    }
+}
+
+bool wideTile(Projection p, uint token, uint columnTile) {
+    return fp4Table[(token * p.columns + columnTile * RT_NVFP4_COLUMN_TILE) * 8u] != 0.0;
+}
+
+void projectTile(Projection p, uint token, uint channel, uint columnTile) {
+    if (channel < p.channels && cfg.index == 7u && (columnTile & 1u) == 0u && !wordBlockHit(channel, columnTile / 2u))
+        atomicOr(arithmeticStatus[0], 64u);
+    // This decision depends only on workgroup Y/Z, never on the output lane.
+    // The reducer computes wide tiles directly and does not read their partials.
+    if (wideTile(p, token, columnTile)) return;
+    // Keep all 32 shuffle sources active for a partial output tile.
+    uint sourceRow = physicalWeightRow(coefficientMode(p.format), min(channel, p.channels - 1u));
+    uint base = nvfp4WordAddress(p.weight, p.format, sourceRow, p.columns, 0u);
+    uint stride = nvfp4WordAddress(p.weight, p.format, sourceRow, p.columns, 1u) - base;
+    uint first = columnTile * RT_NVFP4_COLUMN_TILE;
+    uint blocks = min(RT_NVFP4_COLUMN_TILE, p.columns - first) / RT_NVFP4_BLOCK_COLUMNS;
+    uint bank = uint(cfg.index == 7u);
+    base += (first / RT_NVFP4_BLOCK_COLUMNS) * RT_NVFP4_BLOCK_WORDS * stride;
+    float sum = 0.0;
+    for (uint block = 0u; block < blocks; ++block) {
+        uint at = base + block * RT_NVFP4_BLOCK_WORDS * stride;
+        uint scales = nvfp4LoadWord(bank, at);
+        for (uint group = 0u; group < 4u; ++group) {
+            uint k = first + block * RT_NVFP4_BLOCK_COLUMNS + group * 16u;
+            uint low = nvfp4LoadWord(bank, at + (1u + group * 2u) * stride);
+            uint high = nvfp4LoadWord(bank, at + (2u + group * 2u) * stride);
+            float dot = 0.0;
+            for (uint part = 0u; part < 4u; ++part) {
+                // The warp holds the eight E2M1 magnitudes of four inputs.
+                uint lookup = (token * p.columns + k + part * 4u) * 8u;
+                float entry = fp4Table[lookup + gl_SubgroupInvocationID];
+                uint packed = (part & 1u) == 0u ? low : high;
+                for (uint i = 0u; i < 4u; ++i) {
+                    uint code = (packed >> (8u * i + 4u * (part >> 1u))) & 15u;
+                    float product = subgroupShuffle(entry, i * 8u + (code & 7u));
+                    dot += uintBitsToFloat(floatBitsToUint(product) ^ ((code & 8u) << 28u));
+                }
+            }
+            sum = fma(dot, nvfp4Scale((scales >> (8u * group)) & 255u), sum);
+        }
+    }
+    if (channel < p.channels) {
+        uint columnTiles = (p.columns + RT_NVFP4_COLUMN_TILE - 1u) / RT_NVFP4_COLUMN_TILE;
+        fp4Partials[(token * columnTiles + columnTile) * p.channels + channel] = sum;
+    }
+}
+
+// Finite FP32 inputs are multiples of 2^-149 and NVFP4 weights of 2^-10.
+// In units of 2^-159, a product needs at most 299 bits. Eleven 32-bit
+// words leave room for a uint32 number of products and the sign bit.
+const uint wideWords = 11u;
+const uint doubleLevels[8] = uint[8](0u, 1u, 2u, 3u, 4u, 6u, 8u, 12u);
+
+void addWideTerm(inout uint total[wideWords], uint product, uint shift, uint negative) {
+    uint bit = shift % 32u;
+    uint low = product << bit;
+    uint high = bit == 0u ? 0u : product >> (32u - bit);
+    uint signExtension = 0u - negative;
+    uint carry = negative;
+    for (uint word = shift / 32u; word < wideWords; ++word) {
+        uint carryWord, carryBit;
+        uint value = uaddCarry(total[word], low ^ signExtension, carryWord);
+        total[word] = uaddCarry(value, carry, carryBit);
+        carry = carryWord | carryBit;
+        if (high == 0u && carry == negative) break;
+        low = high;
+        high = 0u;
+    }
+}
+
+float roundWideSum(inout uint total[wideWords]) {
+    uint sign = total[wideWords - 1u] & RT_SIGN;
+    if (sign != 0u) {
+        uint carry = 1u;
+        for (uint i = 0u; i < wideWords; ++i) {
+            uint nextCarry;
+            total[i] = uaddCarry(~total[i], carry, nextCarry);
+            carry = nextCarry;
+        }
+    }
+    int word = int(wideWords) - 1;
+    while (word >= 0 && total[word] == 0u) --word;
+    if (word < 0) return 0.0;
+    int leading = word * 32 + findMSB(total[word]);
+    int exponent = leading - 159;
+    if (exponent > 127) return uintBitsToFloat(sign | RT_INFINITY);
+
+    // Discard at least ten bits to round to the FP32 subnormal quantum.
+    uint right = uint(max(10, leading - 23));
+    uint at = right / 32u, bit = right % 32u;
+    uint significand = total[at] >> bit;
+    if (bit != 0u) significand |= total[at + 1u] << (32u - bit);
+    uint guardWord = (right - 1u) / 32u, guardBit = (right - 1u) % 32u;
+    if ((total[guardWord] & (1u << guardBit)) != 0u) {
+        uint sticky = total[guardWord] & ((1u << guardBit) - 1u);
+        for (uint i = 0u; i < guardWord; ++i) sticky |= total[i];
+        if (sticky != 0u || (significand & 1u) != 0u) ++significand;
+    }
+    uint magnitude = exponent < -126 ? significand : (uint(exponent + 126) << 23u) + significand;
+    return uintBitsToFloat(sign | magnitude);
+}
+
+float wideProjection(Projection p, uint token, uint channel) {
+    uint row = physicalWeightRow(coefficientMode(p.format), channel);
+    uint base = nvfp4WordAddress(p.weight, p.format, row, p.columns, 0u);
+    uint stride = nvfp4WordAddress(p.weight, p.format, row, p.columns, 1u) - base;
+    uint bank = uint(cfg.index == 7u);
+    uint total[wideWords];
+    for (uint i = 0u; i < wideWords; ++i) total[i] = 0u;
+    // Accumulate all columns before rounding, including those whose fast tile was finite.
+    for (uint block = 0u; block < p.columns / RT_NVFP4_BLOCK_COLUMNS; ++block) {
+        uint at = base + block * RT_NVFP4_BLOCK_WORDS * stride;
+        uint scales = nvfp4LoadWord(bank, at);
+        for (uint group = 0u; group < 4u; ++group) {
+            uint scale = (scales >> (8u * group)) & 255u;
+            uint scaleExponent = (scale >> 3u) & 15u;
+            uint scaleDigits = (scale & 7u) + (scaleExponent == 0u ? 0u : 8u);
+            if (scaleDigits == 0u || scale == 127u) continue;
+            uint scaleShift = max(1u, scaleExponent) - 1u;
+            uint low = nvfp4LoadWord(bank, at + (1u + 2u * group) * stride);
+            uint high = nvfp4LoadWord(bank, at + (2u + 2u * group) * stride);
+            uint k = RT_NVFP4_BLOCK_COLUMNS * block + 16u * group;
+            for (uint axis = 0u; axis < 16u; ++axis) {
+                uint packed = (axis & 4u) == 0u ? low : high;
+                uint code = (packed >> ((axis & 3u) * 8u + (axis >> 3u) * 4u)) & 15u;
+                uint weightDigits = scaleDigits * doubleLevels[code & 7u];
+                if (weightDigits == 0u) continue;
+                uint bits = floatBitsToUint(fp4Table[(token * p.columns + k + axis) * 8u + 2u]);
+                uint magnitude = bits & RT_MAGNITUDE;
+                if (magnitude == 0u) continue;
+                if (magnitude >= RT_INFINITY) return rtInvalid(8u);
+                uint encodedExponent = magnitude >> 23u;
+                uint digits = (magnitude & 0x7fffffu) | (encodedExponent == 0u ? 0u : 0x800000u);
+                uint shift = max(1u, encodedExponent) - 1u + scaleShift;
+                addWideTerm(total, digits * weightDigits, shift, (bits >> 31u) ^ (code >> 3u));
+            }
+        }
+    }
+    return roundWideSum(total);
+}
+
+float reducePartials(Projection p, uint token, uint channel, uint tiles) {
+    uint at = token * tiles * p.channels + channel;
+    vec4 sums = vec4(0.0);
+    uint i = 0u;
+    for (; i + 3u < tiles; i += 4u) {
+        sums.x += fp4Partials[at + (i + 0u) * p.channels];
+        sums.y += fp4Partials[at + (i + 1u) * p.channels];
+        sums.z += fp4Partials[at + (i + 2u) * p.channels];
+        sums.w += fp4Partials[at + (i + 3u) * p.channels];
+    }
+    for (; i < tiles; ++i) sums.x += fp4Partials[at + i * p.channels];
+    return (sums.x + sums.y) + (sums.z + sums.w);
+}
+
+void finishProjection(Projection p, uint token, uint channel) {
+    uint tiles = (p.columns + RT_NVFP4_COLUMN_TILE - 1u) / RT_NVFP4_COLUMN_TILE;
+    uint wide = 0u;
+    // Every lane participates, including the unused lanes of a short output tile.
+    for (uint i = gl_SubgroupInvocationID; i < tiles; i += gl_SubgroupSize)
+        wide |= uint(wideTile(p, token, i));
+    wide = subgroupOr(wide);
+    if (channel >= p.channels) return;
+    float signal = wide != 0u ? wideProjection(p, token, channel) : reducePartials(p, token, channel, tiles);
+    if (wide == 0u && !rtFinite(signal)) signal = wideProjection(p, token, channel);
+    if (cfg.index == 7u) {
+        wordResult[8192u + channel] = floatBitsToUint(signal);
+    } else {
+        uint gateCount = gl_LocalInvocationIndex == 0u ? min(gl_WorkGroupSize.x, p.channels - channel) : 0u;
+        geometryStoreProjection(cfg.index, p.full, cfg.checkpoint + token, channel, signal, gateCount);
+    }
+}
+
+void main() {
+    if (stopped()) return;
+    Projection p = projection();
+    uint token = gl_WorkGroupID.y;
+    uint channel = gl_GlobalInvocationID.x;
+    if (operation == 0u) buildTable(p, token);
+    else if (operation == 1u) projectTile(p, token, channel, gl_WorkGroupID.z);
+    else finishProjection(p, token, channel);
+    if (operation != 1u) {
+        uint count = subgroupAdd(rtLocalQueries);
+        if (subgroupElect() && count != 0u && atomicAdd(arithmeticStatus[1], count) > 0xffffffffu - count)
+            atomicAdd(arithmeticStatus[2], 1u);
+    }
+}

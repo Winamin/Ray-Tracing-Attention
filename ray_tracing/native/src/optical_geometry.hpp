@@ -23,6 +23,7 @@ class ShapeMesh
 public:
     Engine &e;
     uint32_t count, perInstance, groups;
+    VkBuildAccelerationStructureFlagsKHR buildFlags;
     Buffer *vertices{}, *instances{};
     std::vector<Leaf> leaves;
     std::vector<VkAccelerationStructureKHR> tops;
@@ -30,7 +31,9 @@ public:
     std::vector<VkAccelerationStructureGeometryKHR> topGeometry;
     std::vector<Buffer *> topStorage;
     std::vector<VkAccelerationStructureInstanceKHR> hostInstances;
-    ShapeMesh(Engine &engine, uint32_t n, uint32_t verts, uint32_t groupCount, bool translated = false, bool deferBuild = false) : e(engine), count(n), perInstance(verts), groups(groupCount)
+    ShapeMesh(Engine &engine, uint32_t n, uint32_t verts, uint32_t groupCount, bool translated = false, bool deferBuild = false,
+              VkBuildAccelerationStructureFlagsKHR flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
+        : e(engine), count(n), perInstance(verts), groups(groupCount), buildFlags(flags)
     {
         auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
         vertices = e.buffer(size_t(count) * perInstance * 12, usage);
@@ -68,7 +71,7 @@ public:
             tr.indexType = VK_INDEX_TYPE_NONE_KHR;
             VkAccelerationStructureBuildGeometryInfoKHR bi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
             bi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-            bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+            bi.flags = buildFlags;
             bi.geometryCount = 1;
             bi.pGeometries = &leaf.geometry;
             uint32_t primitives = perInstance / 3;
@@ -104,7 +107,7 @@ public:
             topGeometry.push_back(geometry);
             VkAccelerationStructureBuildGeometryInfoKHR bi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
             bi.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-            bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+            bi.flags = buildFlags;
             bi.geometryCount = 1;
             bi.pGeometries = &topGeometry.back();
             VkAccelerationStructureBuildSizesInfoKHR sizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
@@ -130,7 +133,8 @@ public:
             vkFreeCommandBuffers(e.device, e.pool, 1, &c);
         }
     }
-    void build(VkCommandBuffer command, uint32_t active, bool initial = false, bool onlyTop = false, uint32_t first = 0, uint32_t topGroup = ~0u)
+    void build(VkCommandBuffer command, uint32_t active, bool initial = false, bool onlyTop = false, uint32_t first = 0, uint32_t topGroup = ~0u,
+               uint32_t primitiveCount = 0u)
     {
         std::vector<VkAccelerationStructureBuildGeometryInfoKHR> infos;
         std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges;
@@ -140,7 +144,7 @@ public:
                 auto &leaf = leaves[i];
                 VkAccelerationStructureBuildGeometryInfoKHR bi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
                 bi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-                bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+                bi.flags = buildFlags;
                 bi.mode = initial ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
                 bi.srcAccelerationStructure = initial ? VK_NULL_HANDLE : leaf.handle;
                 bi.dstAccelerationStructure = leaf.handle;
@@ -148,7 +152,7 @@ public:
                 bi.pGeometries = &leaf.geometry;
                 bi.scratchData.deviceAddress = (leaf.scratch->address + e.alignment - 1) & ~VkDeviceAddress(e.alignment - 1);
                 infos.push_back(bi);
-                ranges.push_back({perInstance / 3, 0, 0, 0});
+                ranges.push_back({primitiveCount ? primitiveCount : perInstance / 3, 0, 0, 0});
             }
         if (!infos.empty())
         {
@@ -162,7 +166,7 @@ public:
         {
             VkAccelerationStructureBuildGeometryInfoKHR bi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
             bi.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-            bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+            bi.flags = buildFlags;
             bi.mode = initial ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
             bi.srcAccelerationStructure = initial ? VK_NULL_HANDLE : tops[group];
             bi.dstAccelerationStructure = tops[group];

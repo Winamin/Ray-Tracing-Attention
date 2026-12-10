@@ -13,8 +13,10 @@ NATIVE=Path(__file__).resolve().parents[1]/'native'
 
 def build(spec, output=None):
     spec.validate()
+    model_config=''.join(f'#define {name} {value}\n' for name,value in spec.defines().items())
     files=sorted(p for p in NATIVE.rglob('*') if p.is_file())
     digest=hashlib.sha256(spec.fingerprint.encode())
+    digest.update(model_config.encode())
     for p in files: digest.update(p.relative_to(NATIVE).as_posix().encode());digest.update(p.read_bytes())
     local_compiler=LOCAL/'tools/glslang/bin/glslangValidator.exe'
     if not local_compiler.exists():local_compiler=LOCAL/'tools/glslang/mingw64/bin/glslangValidator.exe'
@@ -28,19 +30,24 @@ def build(spec, output=None):
     match=re.search(r'Glslang Version: \d+:(\d+)\.(\d+)',version.stdout)
     vector_decode=bool(match and tuple(map(int,match.groups()))>=(16,6))
     digest.update(str(vector_decode).encode())
-    target=Path(output) if output else LOCAL/'build'/digest.hexdigest()[:20]
+    digest.update(Path(__file__).read_bytes())
+    build_key=digest.hexdigest()
+    target=Path(output) if output else LOCAL/'build'/build_key[:20]
     executable=target/('rt_optical_resident.exe' if os.name=='nt' else 'rt_optical_resident')
-    if executable.exists() and (target/'complete').exists(): return executable
+    marker=target/'complete'
+    if executable.exists() and marker.is_file() and marker.read_text(encoding='utf8')==build_key: return executable
     target.mkdir(parents=True,exist_ok=True)
-    lines=[f'#define {k} {v}' for k,v in spec.defines().items()]
-    (target/'rt_model_config.h').write_text('\n'.join(lines)+'\n',encoding='utf8')
+    marker.unlink(missing_ok=True)
+    (target/'rt_model_config.h').write_text(model_config,encoding='utf8')
     full=list(spec.full_layers)
     mapping=[full.index(i) if i in full else 0 for i in range(spec.depth)]
     cpp='constexpr uint32_t MODEL_FULL_LAYERS[]={'+','.join(map(str,full or [0]))+'};\n'
     cpp+='constexpr uint32_t MODEL_FULL_INDEX[]={'+','.join(map(str,mapping))+'};\n'
     (target/'rt_layer_map.hpp').write_text(cpp,encoding='utf8')
     commands=[]
-    shader_names=('resident_math','resident_mlp','resident_batch2','resident_pack','resident_attention','resident_attention_receipt','resident_attention_dense','resident_attention_local','resident_attention_classes','resident_auxiliary','resident_state','resident_ray','reply_cache','optical_path_key','history_cache','resident_geometry_arithmetic','resident_geometry_model')
+    shader_names=('resident_math','resident_mlp','resident_batch2','resident_pack','resident_attention','resident_attention_receipt','resident_attention_dense','resident_attention_local','resident_attention_classes','resident_auxiliary','resident_state','resident_ray','reply_cache','optical_path_key','history_cache','resident_geometry_arithmetic','resident_geometry_model','resident_geometry_nvfp4')
+    if spec.full_layers:
+        shader_names+=('resident_geometry_key_index',)
     prefill_scratch_names=('resident_attention_prefill_decode','resident_attention_prefill_scratch') if spec.full_layers and spec.attention_head_dim>=64 else ()
     shader_names+=prefill_scratch_names
     local_split_names=()
@@ -73,7 +80,7 @@ def build(spec, output=None):
     for command in commands:
         r=subprocess.run(command,capture_output=True,text=True,encoding='utf8',errors='replace',**options)
         if r.returncode: raise RuntimeError(r.stdout+r.stderr)
-    (target/'complete').write_text(spec.fingerprint,encoding='utf8')
+    marker.write_text(build_key,encoding='utf8')
     return executable
 
 def main(argv=None):

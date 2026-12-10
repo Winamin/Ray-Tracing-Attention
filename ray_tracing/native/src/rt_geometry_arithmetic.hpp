@@ -1,14 +1,14 @@
 #pragma once
 #include "optical_geometry.hpp"
+#include "rt_geometry_layout.hpp"
 
 class RTArithmeticSpace
 {
 public:
     static constexpr uint32_t exponentialSegments = 4096u;
-    static constexpr uint32_t pairTemplates = 256u, pairGroups = 256u, pairPlanes = 65536u;
     Engine &e;
     Buffer *vertices{}, *instances{}, *topStorage{}, *topScratch{};
-    std::array<Leaf, 5> fields{};
+    std::array<Leaf, RT_PRODUCT_FIELD + 1u> fields{};
     VkAccelerationStructureKHR top{};
     uint64_t residentBytes{};
 
@@ -36,22 +36,19 @@ public:
         }
         quad({-1.f, -1.f, -1.f}, {3.f, -1.f, 3.f}, {3.f, 3.f, 3.f}, {-1.f, 3.f, -1.f});
         quad({-1.f, -1.f, -1.f}, {3.f, -1.f, -1.f}, {3.f, 3.f, 3.f}, {-1.f, 3.f, 3.f});
-        for(uint32_t p=0;p<pairTemplates;p++)
-        {
-            float center=float(p*8u)+0.75f,b=float(p)/256.f;
-            quad({-1.f,-1.f,center-b},{1.f,-1.f,center-b},
-                 {1.f,1.f,center+b},{-1.f,1.f,center+b});
-        }
+        constexpr float leg = RT_PRODUCT_LEG;
+        triangle({0.f, 0.f, 0.f}, {leg, 0.f, 0.f}, {0.f, leg, 0.f});
         const auto inputUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
         vertices = e.buffer(points.size() * sizeof(float), inputUsage);
         e.upload(vertices, points.data(), vertices->size);
-        std::vector<VkAccelerationStructureInstanceKHR> roots(4u+pairGroups);
+        std::vector<VkAccelerationStructureInstanceKHR> roots(fields.size());
+        const std::array<uint32_t, RT_PRODUCT_FIELD + 1u> triangleCounts{2u, 2u, exponentialSegments * 2u, 4u, 1u};
         uint32_t firstVertex = 0;
         for (uint32_t id = 0; id < fields.size(); id++)
         {
             auto &field = fields[id];
-            field.count = id == 2u ? exponentialSegments * 2u : id == 3u ? 4u : id == 4u ? pairTemplates*2u : 2u;
+            field.count = triangleCounts[id];
             field.geometry = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
             field.geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
             field.geometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
@@ -80,23 +77,11 @@ public:
             check(e.createAS(e.device, &create, nullptr, &field.handle), "create arithmetic triangle BLAS");
             VkAccelerationStructureDeviceAddressInfoKHR address{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
             address.accelerationStructure = field.handle;
-            VkDeviceAddress reference=e.asAddress(e.device,&address);
-            if(id<4u)
-            {
-                auto &root=roots[id];
-                root.transform.matrix[0][0]=root.transform.matrix[1][1]=root.transform.matrix[2][2]=1.f;
-                root.instanceCustomIndex=id;root.mask=1u<<id;
-                root.accelerationStructureReference=reference;
-            }
-            else for(uint32_t group=0;group<pairGroups;group++)
-            {
-                auto &root=roots[4u+group];
-                root.transform.matrix[0][0]=root.transform.matrix[1][1]=root.transform.matrix[2][2]=1.f;
-                root.transform.matrix[0][3]=float(group*4u);
-                root.transform.matrix[2][0]=float(group)/256.f;
-                root.instanceCustomIndex=(4u<<16u)|(group*pairTemplates);
-                root.mask=16u;root.accelerationStructureReference=reference;
-            }
+            auto &root = roots[id];
+            root.transform.matrix[0][0] = root.transform.matrix[1][1] = root.transform.matrix[2][2] = 1.f;
+            root.instanceCustomIndex = id;
+            root.mask = 1u << id;
+            root.accelerationStructureReference = e.asAddress(e.device, &address);
         }
         instances = e.buffer(roots.size()*sizeof(roots[0]), inputUsage);
         e.upload(instances, roots.data(), instances->size);

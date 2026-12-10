@@ -9,11 +9,6 @@ public:
     using Key = std::array<uint32_t, 8>;
     struct Block
     {
-        struct Geometry {
-            ShapeMesh scene;bool ready=false,sharedLayers;
-            Geometry(Engine& e,bool shared):scene(e,shared?1u:std::max(1u,MODEL_FULL),96u,1u),sharedLayers(shared){}
-            uint32_t layer(uint32_t index)const{return sharedLayers?0u:index;}
-        };
         struct AttentionLayer
         {
             Buffer *payload{};
@@ -24,14 +19,13 @@ public:
         Engine &e;
         uint32_t first, count;
         bool ready = false;
-        std::shared_ptr<Geometry> geometry;
         Buffer *packets{}, *marks{};
         bool attentionReady = false;
         uint32_t attentionDomains{}, attentionHeadDim{}, attentionKVWidth{}, attentionPacketBytes{};
         std::vector<uint32_t> attentionFullLayers;
         std::vector<AttentionLayer> attentionLayers;
-        Block(Engine &engine, uint32_t begin, uint32_t n,std::shared_ptr<Geometry> shared={}) : e(engine), first(begin), count(n)
-        ,geometry(shared?std::move(shared):std::make_shared<Geometry>(e, false)){
+        Block(Engine &engine, uint32_t begin, uint32_t n) : e(engine), first(begin), count(n)
+        {
             auto usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
             packets = e.buffer(size_t(std::max(1u, MODEL_FULL)) * n * HISTORY_BYTES, usage);
             marks = e.buffer(size_t(std::max(1u, MODEL_FULL)) * n * 8u, usage);
@@ -82,7 +76,6 @@ public:
     VkPipeline pipeline{};
     std::vector<std::shared_ptr<Entry>> entries;
     std::map<Key, std::weak_ptr<Block>> blocks;
-    std::map<uint64_t,std::weak_ptr<Block::Geometry>> geometries;
     uint64_t clock{}, evictions{}, lookupRays{};
     double lookupMs{};
     SharedHistoryCache(Engine &engine) : e(engine){
@@ -237,19 +230,13 @@ public:
                 n += entry->snapshot.bytes;
         return n;
     }
-    std::shared_ptr<Block::Geometry> sharedGeometry(uint32_t first,uint32_t count){
-        uint64_t key=(uint64_t(first)<<32u)|count;auto& saved=geometries[key];auto geometry=saved.lock();
-        if(!geometry){geometry=std::make_shared<Block::Geometry>(e,true);saved=geometry;}return geometry;
-    }
     uint64_t blockBytes() const
     {
-        uint64_t n = 0;std::set<const Block::Geometry*> seen;
-        for (auto &pair : blocks)
+        uint64_t n = 0;
+        for (const auto &pair : blocks)
             if (auto b = pair.second.lock())
-                {
-            n += b->bytes();
-        if(seen.insert(b->geometry.get()).second)n+=b->geometry->scene.sceneBytes();
-        }return n;
+                n += b->bytes();
+        return n;
     }
     uint32_t size() const
     {
@@ -296,15 +283,9 @@ public:
         check(vkEndCommandBuffer(c), "end shared boundary publication");
         e.submit(c);
         vkFreeCommandBuffers(e.device, e.pool, 1, &c);
-        // Immutable block geometry has finished building before publication.
-        // Its BLAS and vertices stay shared; build scratch is reusable now.
-        for(auto& pair:blocks)if(auto b=pair.second.lock())if(b->geometry->ready)b->geometry->scene.releaseScratch();
         for (auto it = blocks.begin(); it != blocks.end();)
             if (it->second.expired())
                 it = blocks.erase(it);else ++it;
-        for(auto it=geometries.begin();it!=geometries.end();)if(it->second.expired())it=geometries.erase(it);
-            else
-                ++it;
     }
     ~SharedHistoryCache()
     {

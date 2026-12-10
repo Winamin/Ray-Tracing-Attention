@@ -9,11 +9,11 @@ import numpy as np
 
 
 class GeometryRuntime:
-    """Debug scalar arithmetic, MLP and single-head attention through RT distances.
+    """Debug scalar arithmetic, MLP and single-head attention through RT queries.
 
-    Exponentials use a compiled piecewise-linear surface. Shader integer logic
-    encodes operands and connects ray queries;
-    floating arithmetic and reductions are evaluated by triangle intersections.
+    Dot products use a triangle's hit distance and barycentric coordinates
+    to construct mantissa multiples, then accumulate in FP32. Scalar operations
+    use their own surfaces, including a piecewise-linear exponential.
     """
 
     OPERATIONS = {
@@ -46,8 +46,8 @@ class GeometryRuntime:
                 'arithmetic': 'triangle_intersection_distance',
                 'operand_encoding': 'shader_integer_ieee754',
                 'softmax_reference_selection': 'rt_closest_hit',
-                'dot_product': 'two_coordinate_plane_fragments',
-                'pair_planes': 65536, 'pair_templates': 64, 'pair_instances': 1024,
+                'dot_product': 'triangle_mantissa_radix4', 'product_triangles': 1,
+                'pair_planes': 0, 'pair_templates': 0, 'pair_instances': 0,
                 'model_loaded': False,
             }
         except BaseException:
@@ -101,7 +101,7 @@ class GeometryRuntime:
         return {
             'values': np.frombuffer(payload, '<f4', count=output_count, offset=56).copy(),
             'rays': rays, 'space_builds': builds, 'blas_count': 5, 'tlas_count': 1,
-            'instance_count': 1028, 'pair_planes': 65536,
+            'instance_count': 5, 'product_triangles': 1, 'pair_planes': 0,
             'space_bytes': resident_bytes, 'exponential_segments': segments,
             'setup_wall_ms': setup_ms, 'gpu_ms': gpu_ms, 'request_wall_ms': setup_ms + wall_ms,
             'exponential': 'piecewise_linear_rt_exp2',

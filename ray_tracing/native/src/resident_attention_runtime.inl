@@ -1044,12 +1044,6 @@ void attentionCheck(uint32_t rows, uint32_t layer)
         }
         vkFreeCommandBuffers(e.device, e.pool, 1u, &c);
     }
-    auto rebuild = e.command();
-    begin(rebuild);
-    history->build(rebuild, history->count, true);
-    check(vkEndCommandBuffer(rebuild), "end attention diagnostic geometry build");
-    e.submit(rebuild);
-    vkFreeCommandBuffers(e.device, e.pool, 1u, &rebuild);
     std::vector<float> queryRows(size_t(rows) * MODEL_A, 0.f), gateRows(size_t(rows) * MODEL_W, 0.f);
     for (uint32_t row = 0; row < rows; row++)
     {

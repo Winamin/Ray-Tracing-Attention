@@ -1,0 +1,175 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "resident_common.glsl"
+#include "resident_geometry_key_data.glsl"
+
+layout(std430,binding=47) buffer GeometryStatus { uint arithmeticStatus[]; };
+layout(binding=50) uniform accelerationStructureEXT keyDirectoryAS;
+layout(binding=51) uniform accelerationStructureEXT keyBatchAS;
+layout(std430,binding=52) buffer KeyDirectoryVertices { float directoryVertices[]; };
+layout(std430,binding=53) buffer KeyBatchVertices { float batchVertices[]; };
+layout(std430,binding=54) buffer KeyBatchWork { uvec4 batchWork[]; };
+
+uint references(uint id) { return 1u + cfg.capacity + id; }
+uint freeKey(uint index) { return 1u + 2u * cfg.capacity + index; }
+uint savedKey(uint id) { return 1u + 3u * cfg.capacity + id * (2u * geometryKeyPairs); }
+uint packet(uint row) { return keySlot(row) * (HISTORY_RECORD_BYTES / 8u); }
+uint pendingKey(uint index) { return savedKey(cfg.capacity) + 2u * index; }
+
+void writePendingKey(uint id, uint hash) {
+    uint address = pendingKey(cfg.padding0);
+    geometryKeyClasses[address] = id;
+    geometryKeyClasses[address + 1u] = hash;
+}
+
+vec2 keyPoint(uint hash) { return 4.0 * vec2(hash & 65535u, hash >> 16u); }
+
+void writeTriangle(bool directory, uint index, uint hash, float depth, bool activeKey) {
+    vec2 point = keyPoint(hash);
+    float x = activeKey ? point.x : uintBitsToFloat(0x7fc00000u);
+    float vertices[9] = float[9](x - 0.5, point.y - 0.5, depth,
+                                x, point.y + 0.5, depth, x + 0.5, point.y - 0.5, depth);
+    for (uint i = 0u; i < 9u; i++) {
+        if (directory) directoryVertices[index * 9u + i] = vertices[i];
+        else batchVertices[index * 9u + i] = vertices[i];
+    }
+}
+
+void resetKeys(uint id) {
+    if (id == 0u) geometryKeyClasses[0] = cfg.capacity;
+    geometryKeyClasses[geometrySlotClass(id)] = missingGeometryKey;
+    geometryKeyClasses[references(id)] = 0u;
+    geometryKeyClasses[freeKey(id)] = cfg.capacity - 1u - id;
+    writeTriangle(true, id, 0u, 0.0, false);
+}
+
+void releaseSlot(uint row) {
+    uint slot = keySlot(row);
+    if (slots[slot].x != absolute(row)) {
+        batchWork[row] = uvec4(0u, missingGeometryKey, row, 0u);
+        return;
+    }
+    uint address = geometrySlotClass(slot), previous = geometryKeyClasses[address];
+    geometryKeyClasses[address] = missingGeometryKey;
+    if (previous != missingGeometryKey && atomicAdd(geometryKeyClasses[references(previous)], 0xffffffffu) == 1u) {
+        uint tail = atomicAdd(geometryKeyClasses[0], 1u);
+        geometryKeyClasses[freeKey(tail)] = previous;
+        writeTriangle(true, previous, 0u, 0.0, false);
+    }
+
+    uint start = packet(row), hash = 2166136261u;
+    for (uint i = 0u; i < geometryKeyPairs; i++) {
+        uvec2 pair = keyGeometry[start + i];
+        hash = ((hash ^ pair.x) * 16777619u ^ pair.y) * 16777619u;
+    }
+    hash = (hash ^ (hash >> 16u)) * 0x7feb352du;
+    batchWork[row] = uvec4(hash ^ (hash >> 15u), missingGeometryKey, row, 1u);
+}
+
+bool sameKey(uint start, uint candidate, bool directory) {
+    // The BVH can still contain a released ID until the next merge.
+    if (directory && geometryKeyClasses[references(candidate)] == 0u) return false;
+    uint other = directory ? savedKey(candidate) : packet(candidate);
+    for (uint i = 0u; i < geometryKeyPairs; i++) {
+        uvec2 pair = keyGeometry[start + i];
+        uvec2 check = directory ? uvec2(geometryKeyClasses[other + 2u * i], geometryKeyClasses[other + 2u * i + 1u])
+                                : keyGeometry[other + i];
+        if (any(notEqual(pair, check))) return false;
+    }
+    return true;
+}
+
+uint traceKey(uint row, uint hash, bool directory) {
+    vec3 origin = vec3(keyPoint(hash), -2.0), direction = vec3(0.0, 0.0, 1.0);
+    rayQueryEXT ray;
+    if (directory) {
+        rayQueryInitializeEXT(ray, keyDirectoryAS, gl_RayFlagsNoOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                              255u, origin, 0.01, direction, 4.0);
+    } else {
+        // A +Z ray ends before this row. Its closest verified hit is the first equal K in the batch.
+        rayQueryInitializeEXT(ray, keyBatchAS, gl_RayFlagsNoOpaqueEXT,
+                              255u, origin, 0.01, direction, 4.0 * float(row));
+    }
+    uint start = packet(row);
+    while (rayQueryProceedEXT(ray)) {
+        if (rayQueryGetIntersectionTypeEXT(ray, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        uint candidate = rayQueryGetIntersectionPrimitiveIndexEXT(ray, false);
+        if (sameKey(start, candidate, directory)) rayQueryConfirmIntersectionEXT(ray);
+    }
+    return rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionTriangleEXT
+        ? rayQueryGetIntersectionPrimitiveIndexEXT(ray, true) : missingGeometryKey;
+}
+
+void lookupDirectory(uint row) {
+    uvec4 item = batchWork[row];
+    if (item.w != 0u && geometryKeyClasses[0] != cfg.capacity) {
+        uint start = packet(row);
+        for (uint remaining = cfg.padding0; remaining != 0u; remaining--) {
+            uint address = pendingKey(remaining - 1u), id = geometryKeyClasses[address];
+            if (id != missingGeometryKey && geometryKeyClasses[address + 1u] == item.x && sameKey(start, id, true)) {
+                item.y = id;
+                break;
+            }
+        }
+        if (item.y == missingGeometryKey && cfg.padding1 != 0u)
+            item.y = traceKey(row, item.x, true);
+    }
+    batchWork[row] = item;
+    if (cfg.rows > 1u)
+        writeTriangle(false, row, item.x, 4.0 * float(row), item.w != 0u && item.y == missingGeometryKey);
+}
+
+void assignClass(uint row) {
+    uvec4 item = batchWork[row];
+    if (item.w == 0u || item.y != missingGeometryKey) return;
+    uint earlier = row == 0u ? missingGeometryKey : traceKey(row, item.x, false);
+    if (earlier != missingGeometryKey) {
+        batchWork[row].z = earlier;
+        return;
+    }
+    uint available = atomicAdd(geometryKeyClasses[0], 0xffffffffu);
+    if (available == 0u || available > cfg.capacity) {
+        atomicOr(arithmeticStatus[0], 64u);
+        return;
+    }
+    uint id = geometryKeyClasses[freeKey(available - 1u)], start = packet(row), dest = savedKey(id);
+    for (uint i = 0u; i < geometryKeyPairs; i++) {
+        uvec2 pair = keyGeometry[start + i];
+        geometryKeyClasses[dest + 2u * i] = pair.x;
+        geometryKeyClasses[dest + 2u * i + 1u] = pair.y;
+    }
+    writeTriangle(true, id, item.x, 0.0, true);
+    batchWork[row].y = id;
+    if (cfg.rows == 1u) writePendingKey(id, item.x);
+}
+
+void publishClass(uint row) {
+    uvec4 item = batchWork[row];
+    if (item.w == 0u) return;
+    uint id = batchWork[item.z].y;
+    if (id == missingGeometryKey) {
+        atomicOr(arithmeticStatus[0], 64u);
+        return;
+    }
+    geometryKeyClasses[geometrySlotClass(keySlot(row))] = id;
+    atomicAdd(geometryKeyClasses[references(id)], 1u);
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= cfg.rows) return;
+    if (cfg.stage == 1u && cfg.rows == 1u) writePendingKey(missingGeometryKey, 0u);
+    if (stopped()) return;
+    if (cfg.stage == 0u) resetKeys(index);
+    else if (cfg.stage == 1u) {
+        releaseSlot(index);
+        if (cfg.rows == 1u) {
+            lookupDirectory(index);
+            assignClass(index);
+            publishClass(index);
+        }
+    }
+    else if (cfg.stage == 2u) lookupDirectory(index);
+    else if (cfg.stage == 3u) assignClass(index);
+    else if (cfg.stage == 4u) publishClass(index);
+}

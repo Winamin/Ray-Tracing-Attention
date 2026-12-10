@@ -13,11 +13,6 @@ struct ResidentConfig
     uint32_t stage, rows, layer, position, step, mode, index, capacity, depth, debug, padding0, padding1, checkpoint;
 };
 
-static uint32_t historyInstance(uint32_t layer, uint32_t segment)
-{
-    return segment * 16u;
-}
-
 // Read an exact byte count into destination. A single std::ifstream::read above
 // roughly 2 GiB reports failure with zero bytes consumed on this platform, so a
 // basis larger than that would look truncated even though the file is intact.
@@ -36,58 +31,31 @@ static bool readExact(std::ifstream &stream, char *destination, size_t bytes)
 }
 class ResidentHistory : public ShapeMesh
 {
+    static constexpr uint32_t verticesPerSlot = 3u * RT_HISTORY_PLANE_TRIANGLES;
+    static constexpr uint32_t vertexCount = RT_HISTORY_MICRO_SEGMENT * verticesPerSlot;
 public:
-    uint32_t depth, capacity, chunks;
-    std::vector<bool> migrated;
-    bool rebuildMoved = false;
-    Buffer *originalInstances{};
-    ResidentHistory(Engine &e, uint32_t d, uint32_t cap) : ShapeMesh(e, std::max(1u, MODEL_FULL) * ((cap + 15) / 16), 96, std::max(1u, MODEL_FULL), false, true), depth(d), capacity(cap), chunks((cap + 15) / 16)
+    explicit ResidentHistory(Engine &e) : ShapeMesh(e, 1u, vertexCount, 1u, false, true)
     {
-        const float corners[6][2]{{-1, -1}, {-1, 1}, {1, 1}, {-1, -1}, {1, 1}, {1, -1}};
-        std::vector<float> data(size_t(count) * 96 * 3);
-        for (uint32_t l = 0; l < depth; l++)
-            if (fullLayer(l))
-                for (uint32_t s = 0; s < chunks; s++)
-                {
-                    uint32_t i = (fullIndex(l)) * chunks + s;
-                    auto &instance = hostInstances[i];
-                    instance.mask = 1u;
-                    instance.instanceCustomIndex = historyInstance(l, s);
-                    instance.transform.matrix[0][3] = 4.f * l;
-                    for (uint32_t t = 0; t < 16; t++)
-                        for (uint32_t v = 0; v < 6; v++)
-                        {
-                            size_t at = (size_t(i) * 96 + t * 6 + v) * 3;
-                            data[at] = s * 16 + t < capacity ? .04f * corners[v][0] : 0;
-                            data[at + 1] = s * 16 + t < capacity ? .04f * corners[v][1] : 0;
-                            data[at + 2] = -4.f * (s * 16 + t);
-                        }
-                }
+        const float corners[verticesPerSlot][2]{{-1, -1}, {-1, 1}, {1, 1}, {-1, -1}, {1, 1}, {1, -1}};
+        // Primitive pairs are offsets from the newest token in each query.
+        std::array<float, vertexCount * 3u> data{};
+        for (uint32_t token = 0; token < RT_HISTORY_MICRO_SEGMENT; token++)
+            for (uint32_t vertex = 0; vertex < verticesPerSlot; vertex++)
+            {
+                size_t at = (token * verticesPerSlot + vertex) * 3u;
+                data[at] = corners[vertex][0];
+                data[at + 1u] = corners[vertex][1];
+                data[at + 2u] = RT_HISTORY_PLANE_STEP * token;
+            }
         e.upload(vertices, data.data(), vertices->size);
-        e.upload(instances, hostInstances.data(), instances->size);
-        originalInstances = e.buffer(instances->size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        e.upload(originalInstances, hostInstances.data(), instances->size);
         auto c = e.command();
         e.begin(c);
         build(c, count, true);
         check(vkEndCommandBuffer(c), "end resident history initialization");
         e.submit(c);
         vkFreeCommandBuffers(e.device, e.pool, 1, &c);
+        releaseScratch();
     }
-    void update(VkCommandBuffer c, uint32_t layer, uint32_t first, uint32_t last)
-    {
-        uint32_t group = fullIndex(layer), offset = group * chunks;
-        VkBufferCopy mutableChunks{size_t(offset + first / 16u) * sizeof(hostInstances[0]), size_t(offset + first / 16u) * sizeof(hostInstances[0]), size_t(last / 16u - first / 16u + 1u) * sizeof(hostInstances[0])};
-        vkCmdCopyBuffer(c, originalInstances->handle, instances->handle, 1, &mutableChunks);
-        Engine::barrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
-        bool initial = !migrated.empty() && migrated[group];
-        // Rebased geometry uses BUILD for changed chunks and their TLAS. The
-        // migrated scene's UPDATE path caused device loss on the native GPU.
-        build(c, initial ? offset + chunks : offset + last / 16u + 1u, initial || rebuildMoved, false, initial ? offset : offset + first / 16u, group);
-        if (initial)
-            migrated[group] = false;
-    }
-    ~ResidentHistory() { e.release(originalInstances); }
 };
 
 struct OpticalStateMarker
@@ -187,7 +155,24 @@ public:
     bool rtTransmissionMLP = false, geometricMLP = false, attentionDiagnosticDirty = false, attentionStatsEnabled = false, attentionVMemberDistribution = false, attentionLocalSplit = false;
     std::unique_ptr<RTArithmeticSpace> geometrySpace;
     Buffer *geometryStatus{}, *geometryScores{};
-    VkPipeline geometryPipelines[11]{};
+    VkPipeline geometryPipelines[12]{}, geometryKeyPipeline{};
+    VkPipeline nvfp4Pipelines[3]{};
+    Buffer *nvfp4Table{}, *nvfp4Partials{};
+    std::array<uint32_t, MODEL_LAYERS> nvfp4Matrices{};
+    uint32_t nvfp4BatchRows{};
+    bool nvfp4Head{};
+    bool subgroupShuffle{};
+    VkPhysicalDeviceLimits deviceLimits{};
+    struct GeometryKeyLayer
+    {
+        std::unique_ptr<ShapeMesh> scene;
+        Buffer *classes{};
+        uint32_t primitiveCount{}, pendingWrites{};
+        bool indexed{};
+    };
+    std::array<GeometryKeyLayer, std::max(1u, MODEL_FULL)> geometryKeyLayers;
+    std::unique_ptr<ShapeMesh> geometryKeyBatch;
+    Buffer *geometryKeyWork{};
     uint32_t geometryScoreStride=1u, geometryScoreRows=1u;
     Buffer *attentionReceipts{};
     VkPipeline attentionReceiptPipelines[12]{};
@@ -240,7 +225,7 @@ public:
     std::vector<uint32_t> cachedPrefix, currentGenerated;
     uint32_t stableTokens{};
     std::unique_ptr<SharedHistoryCache> sharedHistory;
-    std::vector<std::shared_ptr<SharedHistoryCache::Block>> attachedBlocks;
+    std::vector<std::shared_ptr<SharedHistoryCache::Block>> liveHistoryBlocks;
     OpticalPathKey::Address pathAddress{};
     uint32_t prefixTokens{}, stateCursor{}, cacheEpoch{};
     bool gpuFieldReady = false;
@@ -289,6 +274,13 @@ public:
             throw std::runtime_error("Invalid attention history block");
         if (attentionBackend >= 2u && sparse)
             throw std::runtime_error("Grouped attention requires complete contribution routing");
+        VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        properties.pNext = &subgroup;
+        vkGetPhysicalDeviceProperties2(e.physical, &properties);
+        subgroupShuffle = (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u
+                       && (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u;
+        deviceLimits = properties.properties.limits;
         std::ifstream inputFile(model, std::ios::binary);
         char magic[8];
         uint32_t header[9];
@@ -296,6 +288,8 @@ public:
         inputFile.read(reinterpret_cast<char *>(header), 36);
         if (!inputFile || std::memcmp(magic, "RTRES004", 8) || header[5] != 4u || header[0] != MODEL_D || header[4] != MODEL_V || !header[1] || header[1] != MODEL_LAYERS || !header[2] || header[2] > header[1] || header[3] % 32)
             throw std::runtime_error("Invalid resident optical student");
+        if (header[6] < 32u + uint64_t(header[1]) * 64u || uint64_t(header[6]) * 4u > deviceLimits.maxStorageBufferRange)
+            throw std::runtime_error("Invalid resident parameter buffer size");
         depth = header[1];
         blocks = header[2];
         middle = header[3];
@@ -324,19 +318,42 @@ public:
 
         wideCooperative = e.cooperativeMatrix2 && RT_ATTENTION_HEAD_DIM % 32u == 0u && !(std::getenv("RT_PREFILL_COOPERATIVE") && std::string(std::getenv("RT_PREFILL_COOPERATIVE")) != "2");
         const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        parameters = e.buffer(p.size() * 4, usage);
-        matrices = e.buffer(m.size() * 4, usage);
-        e.upload(parameters, p.data(), parameters->size);
-        e.upload(matrices, m.data(), matrices->size);
-        m.clear();
-        m.shrink_to_fit();
+        const VkDeviceSize matrixBytes = m.size() * sizeof(uint32_t);
+        const VkDeviceSize matrixAlignment = std::max<VkDeviceSize>(sizeof(uint32_t), deviceLimits.minStorageBufferOffsetAlignment);
+        std::vector<VkBufferCopy> matrixRanges;
+        matrixRanges.reserve(depth);
+        VkDeviceSize alignedBytes = 0;
+        bool directUpload = true;
         for (uint32_t l = 0; l < depth; l++)
         {
             uint32_t base = 32 + l * 64;
-            layerMatrices.push_back({matrices->handle, size_t(p[base + 27]) * 4, size_t(p[base + 28]) * 4});
+            VkDeviceSize offset = VkDeviceSize(p[base + 27]) * sizeof(uint32_t);
+            VkDeviceSize range = VkDeviceSize(p[base + 28]) * sizeof(uint32_t);
+            if (!range || range > deviceLimits.maxStorageBufferRange || offset > matrixBytes || range > matrixBytes - offset)
+                throw std::runtime_error("Invalid model weight range at layer " + std::to_string(l));
+            directUpload &= offset % matrixAlignment == 0u;
+            VkDeviceSize alignedOffset = (alignedBytes + matrixAlignment - 1u) / matrixAlignment * matrixAlignment;
+            matrixRanges.push_back({offset, alignedOffset, range});
+            alignedBytes = alignedOffset + range;
             heads.push_back(p[base + 23]);
         }
-        history = std::make_unique<ResidentHistory>(e, depth, capacity);
+        parameters = e.buffer(p.size() * sizeof(uint32_t), usage);
+        matrices = e.buffer(directUpload ? matrixBytes : alignedBytes, usage);
+        e.upload(parameters, p.data(), parameters->size);
+        if (directUpload)
+            e.upload(matrices, m.data(), matrixBytes);
+        const auto *matrixData = reinterpret_cast<const char *>(m.data());
+        for (const auto &range : matrixRanges)
+        {
+            // Layer-local matrix indices stay unchanged when the device needs padding.
+            VkDeviceSize offset = directUpload ? range.srcOffset : range.dstOffset;
+            if (!directUpload)
+                e.upload(matrices, matrixData + range.srcOffset, range.size, offset);
+            layerMatrices.push_back({matrices->handle, offset, range.size});
+        }
+        m.clear();
+        m.shrink_to_fit();
+        history = std::make_unique<ResidentHistory>(e);
         keyGeometry = e.buffer(size_t(std::max(1u, MODEL_FULL)) * capacity * HISTORY_BYTES, usage);
         lenses = std::make_unique<ShapeMesh>(e, sparseRouting ? (depth + 1) * 32 : MODEL_FULL + 1, 12, sparseRouting ? 4 : 1, false, true);
         uint64_t beforeWord = e.allocated;
@@ -374,6 +391,8 @@ public:
         if (!headFile || std::memcmp(basisMagic, quantization == 4u ? "RTBASQ01" : "RTBAS001", 8) || shape[0] != MODEL_V || shape[1] != MODEL_D)
             throw std::runtime_error("Complete model vocabulary basis required");
         size_t basisBytes = std::filesystem::file_size(source) - 16u;
+        if (!basisBytes || basisBytes % sizeof(uint32_t) != 0u || basisBytes > deviceLimits.maxStorageBufferRange)
+            throw std::runtime_error("Invalid model vocabulary storage range");
         std::vector<uint32_t> basisHost(basisBytes / 4u);
         if (!readExact(headFile, reinterpret_cast<char *>(basisHost.data()), basisBytes))
             throw std::runtime_error("Truncated original word basis");
@@ -415,6 +434,8 @@ public:
         e.upload(geometryStatus, geometryInitial, sizeof(geometryInitial));
         if (geometricMLP || attentionBackend == 6u)
             geometrySpace = std::make_unique<RTArithmeticSpace>(e);
+        if (geometrySpace)
+            allocateNVFP4(p);
         pathScoreDummy = e.buffer(32u, usage);
         uint32_t noPathScores[8]{};
         e.upload(pathScoreDummy, noPathScores, sizeof(noPathScores));
@@ -428,18 +449,23 @@ public:
         attentionClassCounts = e.buffer(4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
         attentionClassLayers.resize(std::max(1u, MODEL_FULL));
         allocatePrefillDecodedHistory();
+        allocateGeometryKeys();
         readback = e.buffer(4 * 1024 * 1024, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
         if (cacheEnabled)
         {
             initializeMarker(liveMarker, true);
         }
-        VkDescriptorSetLayoutBinding bindings[49]{};
+        VkDescriptorSetLayoutBinding bindings[58]{};
+        VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 0u},
+                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0u}};
         uint32_t bindingCount = 0;
-        for (uint32_t i = 0; i < 49; i++)
+        for (uint32_t i = 0; i < residentBindingCount(); i++)
         {
-            bindings[bindingCount++] = {i, ((i < 5 && i != 2) || i == 32 || i == 39 || i == 43 || i == 46) ? VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, i == 6 || i == 32 ? depth : i == 0 || i == 1 || i == 3 ? 4u
-                                                                                                                                                                                                                                            : 1u,
-                                        VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            if (!usesResidentBinding(i)) continue;
+            auto type = residentBindingType(i);
+            uint32_t count = residentBindingSize(i);
+            bindings[bindingCount++] = {i, type, count, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            sizes[type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? 1u : 0u].descriptorCount += count * (depth + 1u);
         }
         VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         sl.bindingCount = bindingCount;
@@ -452,7 +478,6 @@ public:
         pl.pushConstantRangeCount = 1;
         pl.pPushConstantRanges = &pc;
         check(vkCreatePipelineLayout(e.device, &pl, nullptr, &layout), "resident pipeline layout");
-        VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, (16 + depth) * (depth + 1)}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (depth + 1) * (40 + depth)}};
         VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pool.maxSets = depth + 1;
         pool.poolSizeCount = 2;
@@ -472,8 +497,13 @@ public:
             bind(layerSets[l], false, l);
         bind(initialSet, true);
         if (geometrySpace)
-            for (uint32_t operation=0;operation<11u;operation++)
+            for (uint32_t operation=0;operation<(geometryKeyBatch?12u:11u);operation++)
                 geometryPipelines[operation]=e.pipeline("resident_geometry_model",layout,operation,matrixBatchRows,0xffffffffu,wordTile,128u);
+        if (geometryKeyBatch)
+            geometryKeyPipeline=e.pipeline("resident_geometry_key_index",layout,0u,1u,0xffffffffu,wordTile,128u);
+        if (nvfp4Table)
+            for (uint32_t stage = 0; stage < 3u; ++stage)
+                nvfp4Pipelines[stage] = e.pipeline("resident_geometry_nvfp4", layout, stage);
         for (uint32_t i = 0; i < 35; i++)
             if (i != 2 && i != 4 && i != 5 && i != 10)
                 math[i] = e.pipeline("resident_math", layout, i, 1u, 0xffffffffu, wordTile, i == 16u ? readoutWords * 32u : 128u, featureTile, readoutUnroll, readoutWords, quantization == 4u ? (i == 16u ? p[15] : 0xffffffffu) : 0xffffffffu);
@@ -607,7 +637,6 @@ public:
         auto start = Clock::now();
 
         const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        auto enlarged = std::make_unique<ResidentHistory>(e, depth, next);
         auto *newPaths = e.buffer(size_t(MODEL_FULL) * next * HISTORY_BYTES, usage);
         auto *newSlots = e.buffer(size_t(MODEL_FULL) * next * 8u, usage);
         auto *newHits = e.buffer(size_t(workRows) * (next + 1u) * 4u, usage);
@@ -624,8 +653,6 @@ public:
                 vkCmdCopyBuffer(c, keyGeometry->handle, newPaths->handle, 1, &path);
                 VkBufferCopy marks{size_t(layer) * previous * 8u, size_t(layer) * next * 8u, size_t(previous) * 8u};
                 vkCmdCopyBuffer(c, slots->handle, newSlots->handle, 1, &marks);
-                VkBufferCopy vertices{size_t(layer) * history->chunks * 96u * 12u, size_t(layer) * enlarged->chunks * 96u * 12u, size_t(history->chunks) * 96u * 12u};
-                vkCmdCopyBuffer(c, history->vertices->handle, enlarged->vertices->handle, 1, &vertices);
             }
         if (initialized)
         {
@@ -634,17 +661,11 @@ public:
             VkBufferCopy scalars{size_t(11u + previous) * 4u, size_t(11u + next) * 4u, size_t(65536u + attentionStatWords()) * 4u};
             vkCmdCopyBuffer(c, control->handle, newControl->handle, 1, &scalars);
             sync(c);
-            if (absolutePosition)
-                enlarged->build(c, enlarged->count, true);
         }
         check(vkEndCommandBuffer(c), "end GPU history tree growth");
         e.submit(c);
         vkFreeCommandBuffers(e.device, e.pool, 1, &c);
 
-        auto retiredHistory = std::move(history);
-        history = std::move(enlarged);
-        history->migrated.assign(MODEL_FULL, true);
-        history->rebuildMoved = true;
         Buffer *retiredPaths = keyGeometry, *retiredSlots = slots, *retiredHits = hits, *retiredPrompt = prompt, *retiredControl = control;
         keyGeometry = newPaths;
         slots = newSlots;
@@ -659,6 +680,7 @@ public:
         capacity = e.capacity = next;
         allocatePrefillDecodedHistory();
         resizePathScores();
+        allocateGeometryKeys();
         if (cacheEnabled)
         {
             opticalPath->rebind(state, propagation, keyGeometry, control, next);
@@ -667,7 +689,14 @@ public:
         for (uint32_t l = 0; l < depth; l++)
             bind(layerSets[l], false, l);
         bind(initialSet, true);
-        retiredHistory.reset();
+        if (geometryKeyBatch && absolutePosition && !attentionDiagnosticDirty)
+        {
+            c=e.command();begin(c);
+            rebuildGeometryKeys(c,std::min(previous,absolutePosition));
+            check(vkEndCommandBuffer(c), "end geometry key index growth");
+            e.submit(c);
+            vkFreeCommandBuffers(e.device,e.pool,1u,&c);
+        }
         e.release(retiredPaths);
         e.release(retiredSlots);
         e.release(retiredHits);
@@ -689,12 +718,23 @@ public:
         boundPipeline = VK_NULL_HANDLE;
         boundSet = VK_NULL_HANDLE;
     }
+    uint32_t residentBindingCount() const { return nvfp4Table ? 58u : geometryKeyBatch ? 55u : 50u; }
+    bool usesResidentBinding(uint32_t i) const { return i < 50u || (i < 55u && geometryKeyBatch) || i >= 56u; }
+    static VkDescriptorType residentBindingType(uint32_t i)
+    {
+        return ((i < 5u && i != 2u) || i == 32u || i == 39u || i == 43u || i == 46u || i == 50u || i == 51u)
+            ? VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    }
+    uint32_t residentBindingSize(uint32_t i) const
+    {
+        return i == 6u || i == 32u ? depth : i == 0u || i == 1u || i == 3u ? 4u : 1u;
+    }
     void bind(VkDescriptorSet target, bool initial, uint32_t layer = 0)
     {
         VkAccelerationStructureKHR handles[5][4]{};
         for (uint32_t i = 0; i < 4; i++)
         {
-            handles[0][i] = history->tops[fullIndex(layer)];
+            handles[0][i] = history->tops[0];
             handles[1][i] = lenses->tops[sparseRouting ? i : 0u];
             handles[3][i] = words->tops[0];
         }
@@ -703,7 +743,7 @@ public:
         VkAccelerationStructureKHR featureHandles[RT_LAYER_COUNT]{};
         for (uint32_t l = 0; l < depth; l++)
             featureHandles[l] = features ? features->tops[l] : scalars->tops[0];
-        VkWriteDescriptorSetAccelerationStructureKHR as[49]{};
+        VkWriteDescriptorSetAccelerationStructureKHR as[58]{};
         Buffer *classPayload = attentionClassDummy;
         Buffer *pathPayload = pathScoreDummy;
         if (!initial && fullLayer(layer) && !pathScoreLayers.empty())
@@ -714,32 +754,41 @@ public:
             if (candidate)
                 classPayload = candidate;
         }
-        Buffer *buffers[49]{nullptr, nullptr, propagation, nullptr, nullptr, parameters, matrices, basis, state, normalized, query, key, keyGeometry, initial ? words->vertices : history->vertices, decoded, geometry, slots, rays, hits, paths, detector, physical, wordDecoded, scalars->vertices, wordResult, lenses->vertices, baseChart, feedForward, auxiliary, prompt, control, audit, nullptr, features ? features->vertices : scalars->vertices, featureWork, featureRays, featureDown, partialDown, words->vertices, nullptr, pathPayload, pathScoreWork ? pathScoreWork : pathScoreDummy, attentionReceipts, nullptr, prefillDecodedData?prefillDecodedData:attentionClassScratch, prefillDecodedMeta?prefillDecodedMeta:classPayload, nullptr, geometryStatus, geometryScores};
-        VkDescriptorBufferInfo infos[49]{};
-        VkWriteDescriptorSet writes[49]{};
+        const auto *keys = geometryKeyBatch && !initial && fullLayer(layer) ? &geometryKeyLayers[fullIndex(layer)] : nullptr;
+        Buffer *buffers[58]{nullptr, nullptr, propagation, nullptr, nullptr, parameters, matrices, basis, state, normalized, query, key, keyGeometry, initial ? words->vertices : history->vertices, decoded, geometry, slots, rays, hits, paths, detector, physical, wordDecoded, scalars->vertices, wordResult, lenses->vertices, baseChart, feedForward, auxiliary, prompt, control, audit, nullptr, features ? features->vertices : scalars->vertices, featureWork, featureRays, featureDown, partialDown, words->vertices, nullptr, pathPayload, pathScoreWork ? pathScoreWork : pathScoreDummy, attentionReceipts, nullptr, prefillDecodedData?prefillDecodedData:attentionClassScratch, prefillDecodedMeta?prefillDecodedMeta:classPayload, nullptr, geometryStatus, geometryScores,
+                            keys ? keys->classes : attentionClassDummy, nullptr, nullptr, keys ? keys->scene->vertices : scalars->vertices,
+                            geometryKeyBatch ? geometryKeyBatch->vertices : nullptr, geometryKeyWork, nullptr, nvfp4Table, nvfp4Partials};
+        VkDescriptorBufferInfo infos[58]{};
+        VkWriteDescriptorSet writes[58]{};
         uint32_t writeCount = 0;
-        for (uint32_t i = 0; i < 49; i++)
+        for (uint32_t i = 0; i < residentBindingCount(); i++)
         {
+            if (!usesResidentBinding(i)) continue;
             auto &w = writes[writeCount++];
             w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstSet = target;
             w.dstBinding = i;
-            w.descriptorCount = i == 6 || i == 32 ? depth : i == 0 || i == 1 || i == 3 ? 4
-                                                                                       : 1;
-            w.descriptorType = ((i < 5 && i != 2) || i == 32 || i == 39 || i == 43 || i == 46) ? VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            if ((i < 5 && i != 2) || i == 32 || i == 39 || i == 43 || i == 46)
+            w.descriptorCount = residentBindingSize(i);
+            w.descriptorType = residentBindingType(i);
+            if (w.descriptorType == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
             {
                 as[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
                 as[i].accelerationStructureCount = w.descriptorCount;
-                as[i].pAccelerationStructures = i == 46 ? (geometrySpace ? &geometrySpace->top : handles[0]) : i == 32 ? featureHandles : i == 43 ? (attentionClassScene ? attentionClassScene->tops.data() : handles[0])
+                as[i].pAccelerationStructures = i == 50 ? (keys ? keys->scene->tops.data() : handles[0])
+                    : i == 51 ? geometryKeyBatch->tops.data()
+                    : i == 46 ? (geometrySpace ? &geometrySpace->top : handles[0]) : i == 32 ? featureHandles : i == 43 ? (attentionClassScene ? attentionClassScene->tops.data() : handles[0])
                                                                        : i == 39   ? (mlpSurfaces ? mlpSurfaces->tops.data() : handles[0])
                                                                                    : handles[i];
                 w.pNext = &as[i];
             }
+            else if (i == 6u)
+                w.pBufferInfo = layerMatrices.data();
             else
             {
+                if (buffers[i]->size > deviceLimits.maxStorageBufferRange)
+                    throw std::runtime_error("Resident storage range exceeds the device limit at binding " + std::to_string(i));
                 infos[i] = {buffers[i]->handle, 0, buffers[i]->size};
-                w.pBufferInfo = i == 6 ? layerMatrices.data() : &infos[i];
+                w.pBufferInfo = &infos[i];
             }
         }
         vkUpdateDescriptorSets(e.device, writeCount, writes, 0, nullptr);
@@ -808,13 +857,8 @@ public:
                                                     : 0u;
         std::memcpy(&cfg.padding1, &routeAperture, 4);
         bool projection = pipelines == math && cfg.stage == 2u, batch = projection && cfg.rows > 1u;
-        if (projection && attentionBackend==6u && fullLayer(cfg.layer) && (cfg.index==2u || cfg.index==5u))
-        {
-            uint32_t channels=cfg.index==2u?MODEL_D:MODEL_Q+2u*MODEL_GQA+RT_ATTENTION_GATE*MODEL_Q;
-            geometryDispatch(c,cfg,4u,channels,(cfg.rows+matrixBatchRows-1u)/matrixBatchRows,1u,target);
-            geometryPublishError(c,cfg);
+        if (projection && attentionBackend==6u && (cfg.index==2u || cfg.index==5u) && projectGeometryAttention(c,cfg,target))
             return;
-        }
         VkPipeline selected = projection ? matrixProjection[cfg.index - 2u][batch ? 1u : 0u] : pipelines[cfg.stage];
         if (quantization == 4u && projection && cfg.index == 2u)
             selected = outputPipelines[cfg.layer][batch ? 1u : 0u];
@@ -853,7 +897,7 @@ public:
         }
         if (cfg.rows == 1u && projection && cfg.index == 5u)
         {
-            const uint32_t widths[4]{fullLayer(cfg.layer) ? MODEL_Q : RT_STATE_KEY_HEADS * 128u, fullLayer(cfg.layer) ? MODEL_GQA : RT_STATE_KEY_HEADS * 128u, fullLayer(cfg.layer) ? RT_ATTENTION_GATE * MODEL_Q : MODEL_S, fullLayer(cfg.layer) ? MODEL_GQA : MODEL_S};
+            const uint32_t widths[4]{fullLayer(cfg.layer) ? MODEL_Q : RT_STATE_KEY_WIDTH, fullLayer(cfg.layer) ? MODEL_GQA : RT_STATE_KEY_WIDTH, fullLayer(cfg.layer) ? RT_ATTENTION_GATE * MODEL_Q : MODEL_S, fullLayer(cfg.layer) ? MODEL_GQA : MODEL_S};
             for (uint32_t part = 0; part < 4u; part++)
                 if (widths[part])
                 {
@@ -867,7 +911,7 @@ public:
         {
             packMatrixInput(c, cfg, 0u, target ? target : layerSets[cfg.layer]);
             vkCmdPushConstants(c, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cfg), &cfg);
-            const uint32_t widths[4]{fullLayer(cfg.layer) ? MODEL_Q : RT_STATE_KEY_HEADS * 128u, fullLayer(cfg.layer) ? MODEL_GQA : RT_STATE_KEY_HEADS * 128u, fullLayer(cfg.layer) ? RT_ATTENTION_GATE * MODEL_Q : MODEL_S, fullLayer(cfg.layer) ? MODEL_GQA : MODEL_S};
+            const uint32_t widths[4]{fullLayer(cfg.layer) ? MODEL_Q : RT_STATE_KEY_WIDTH, fullLayer(cfg.layer) ? MODEL_GQA : RT_STATE_KEY_WIDTH, fullLayer(cfg.layer) ? RT_ATTENTION_GATE * MODEL_Q : MODEL_S, fullLayer(cfg.layer) ? MODEL_GQA : MODEL_S};
             for (uint32_t part = 0; part < 4; part++)
                 if (widths[part])
                 {
@@ -1188,7 +1232,7 @@ public:
         launch(c, math, cfg, cfg.rows);
         cfg.stage = 2;
         cfg.index = 5;
-        launch(c, math, cfg, fullLayer(cfg.layer) ? (MODEL_Q + MODEL_GQA) / 2u : quantization == 4u ? (2u * RT_STATE_KEY_HEADS * 128u + 2u * MODEL_S + 3u) / 4u
+        launch(c, math, cfg, fullLayer(cfg.layer) ? (MODEL_Q + MODEL_GQA) / 2u : quantization == 4u ? (2u * RT_STATE_KEY_WIDTH + 2u * MODEL_S + 3u) / 4u
                                                                                                     : MODEL_D,
                cfg.rows);
         if (fullLayer(cfg.layer))
@@ -1205,6 +1249,8 @@ public:
             cfg.checkpoint = historyLower;
             cfg.stage = 34;
             launch(c, math, cfg, 1, cfg.rows);
+            if (geometryKeyBatch)
+                updateGeometryKeys(c,cfg);
             cfg.stage = 6;
             launch(c, math, cfg, 1, cfg.rows);
             if (opticalPath)
@@ -1215,9 +1261,6 @@ public:
             }
             classifyAttentionHistory(c, cfg);
             mark(c, cfg, 1);
-            uint32_t first = cfg.mode == 0 ? 0 : cfg.position % capacity, last = cfg.mode == 0 ? cfg.rows - 1 : cfg.mode == 1 ? first
-                                                                                                                              : (cfg.position + cfg.rows - 1) % capacity;
-            history->update(c, cfg.layer, first, last);
             mark(c, cfg, 2);
             if (pathScorePages && !pathScoreExhausted && cfg.rows == 1u && cfg.mode == 1u)
             {
@@ -1248,7 +1291,7 @@ public:
                 vkCmdFillBuffer(c, hits->handle, 0, size_t(cfg.rows) * (capacity + 1u) * 4u, 0);
                 sync(c);
                 cfg.stage = 0;
-                launch(c, ray, cfg, (cfg.rows * ((capacity + 15u) / 16u) + 7u) / 8u);
+                launch(c, ray, cfg, (cfg.rows * ((capacity + RT_HISTORY_MICRO_SEGMENT - 1u) / RT_HISTORY_MICRO_SEGMENT) + 7u) / 8u);
                 mark(c, cfg, 3);
                 payload(c, cfg);
                 mark(c, cfg, 4);
@@ -1284,6 +1327,8 @@ public:
         if (cfg.debug == 1)
         {
             VkBufferCopy snapshot{0, (size_t(cfg.layer) * captureRows + (cfg.mode == 0u ? 0u : cfg.position)) * MODEL_D * 4u, size_t(cfg.rows) * MODEL_D * 4u};
+            Engine::barrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             vkCmdCopyBuffer(c, state->handle, audit->handle, 1, &snapshot);
             sync(c);
         }
@@ -1451,24 +1496,31 @@ public:
     void prepareBoundary(const std::shared_ptr<SharedHistoryCache::Entry> &entry, const std::vector<SharedHistoryCache::Key> &keys)
     {
         initializeMarker(entry->snapshot, false);
-        for (uint32_t first = 0; first < entry->input.size(); first += 16u)
+        for (uint32_t first = 0; first < entry->input.size(); first += SharedHistoryCache::blockTokens)
         {
-            uint32_t n = std::min(16u, uint32_t(entry->input.size()) - first);
+            uint32_t n = std::min(SharedHistoryCache::blockTokens, uint32_t(entry->input.size()) - first);
             auto identity = keys[first + n];
             auto block = sharedHistory->blocks[identity].lock();
             if (!block)
             {
-                // Full-history planes depend only on absolute position, with
-                // identical vertices in every layer and conversation branch.
-                auto geometry=sparseRouting?nullptr:sharedHistory->sharedGeometry(first,n);
-                block = std::make_shared<SharedHistoryCache::Block>(e, first, n,std::move(geometry));
+                block = std::make_shared<SharedHistoryCache::Block>(e, first, n);
                 sharedHistory->blocks[identity] = block;
             }
             entry->blocks.push_back(block);
         }
     }
+    static size_t historyBlockIndex(const SharedHistoryCache::Block &block)
+    {
+        return block.first / SharedHistoryCache::blockTokens;
+    }
+    static bool hasHistoryBlock(const std::vector<std::shared_ptr<SharedHistoryCache::Block>> &liveBlocks,
+                                const std::shared_ptr<SharedHistoryCache::Block> &block)
+    {
+        size_t index = historyBlockIndex(*block);
+        return index < liveBlocks.size() && liveBlocks[index] == block;
+    }
     void saveBoundary(VkCommandBuffer &c, const std::shared_ptr<SharedHistoryCache::Entry> &entry, uint32_t row,
-                      const std::vector<std::shared_ptr<SharedHistoryCache::Block>> *matchingBlocks = nullptr)
+                      std::vector<std::shared_ptr<SharedHistoryCache::Block>> &liveBlocks)
     {
         for (auto &item : entry->snapshot.items)
         {
@@ -1486,36 +1538,20 @@ public:
                     vkCmdCopyBuffer(c, keyGeometry->handle, b->packets->handle, 1, &packet);
                     VkBufferCopy mark{(size_t(layer) * capacity + b->first) * 8u, size_t(layer) * b->count * 8u, size_t(b->count) * 8u};
                     vkCmdCopyBuffer(c, slots->handle, b->marks->handle, 1, &mark);
-                    if(!b->geometry->ready&&(!b->geometry->sharedLayers||layer==0u)){
-                        VkBufferCopy shape{size_t(layer) * history->chunks * 96u * 12u + size_t(b->first) * 72u, size_t(b->geometry->layer(layer)) * 96u * 12u, size_t(b->count) * 72u};
-                    vkCmdCopyBuffer(c, history->vertices->handle, b->geometry->scene.vertices->handle, 1, &shape);
-                }
                 }
                 sync(c);
-                if(!b->geometry->ready){auto& scene=b->geometry->scene;scene.build(c, scene.count, false);
-                b->geometry->ready=true;}b->ready = true;
+                b->ready = true;
+                size_t index = historyBlockIndex(*b);
+                if (liveBlocks.size() <= index)
+                    liveBlocks.resize(index + 1u);
+                liveBlocks[index] = b;
             }
             // An older immutable packet can gain its derived compact payload
             // after restoration. Only that exact restored block, or the packet
             // frozen above in this command, establishes the source provenance.
-            bool matching = newPackets || (matchingBlocks && std::find(matchingBlocks->begin(), matchingBlocks->end(), b) != matchingBlocks->end());
-            saveAttentionBlock(c, *b, matching);
+            saveAttentionBlock(c, *b, hasHistoryBlock(liveBlocks, b));
         }
         sync(c);
-    }
-    void prepareAttachment(const std::shared_ptr<SharedHistoryCache::Entry> &entry)
-    {
-        auto instances = history->hostInstances;
-        if (entry)
-            for (auto &b : entry->blocks)
-                if (b->count == 16u)
-                    for (uint32_t layer = 0; layer < MODEL_FULL; layer++)
-                    {
-                        VkAccelerationStructureDeviceAddressInfoKHR address{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
-                        address.accelerationStructure = b->geometry->scene.leaves[b->geometry->layer(layer)].handle;
-                        instances[layer * history->chunks + b->first / 16u].accelerationStructureReference = e.asAddress(e.device, &address);
-                    }
-        e.upload(history->instances, instances.data(), history->instances->size);
     }
     void attachBoundary(VkCommandBuffer c, const std::shared_ptr<SharedHistoryCache::Entry> &entry)
     {
@@ -1524,32 +1560,32 @@ public:
         vkCmdFillBuffer(c, slots->handle, 0, slots->size, 0u);
         sync(c);
         restoreSnapshot(c, entry->snapshot);
+        // A pinned block identifies the actual saved packet bytes in this
+        // field. A different source or a field that wrapped needs a copy.
+        bool validLiveHistory = gpuFieldReady && !attentionDiagnosticDirty && gpuFieldPosition <= capacity;
+        bool reuseGeometryKeys = validLiveHistory && gpuFieldPosition == entry->input.size();
         for (auto &b : entry->blocks)
+        {
+            bool reuse = validLiveHistory && hasHistoryBlock(liveHistoryBlocks, b);
+            reuseGeometryKeys = reuseGeometryKeys && reuse;
             for (uint32_t layer = 0; layer < MODEL_FULL; layer++)
             {
-                VkBufferCopy packet{size_t(layer) * b->count * HISTORY_BYTES, (size_t(layer) * capacity + b->first) * HISTORY_BYTES, size_t(b->count) * HISTORY_BYTES};
-                vkCmdCopyBuffer(c, b->packets->handle, keyGeometry->handle, 1, &packet);
+                if (!reuse)
+                {
+                    VkBufferCopy packet{size_t(layer) * b->count * HISTORY_BYTES, (size_t(layer) * capacity + b->first) * HISTORY_BYTES, size_t(b->count) * HISTORY_BYTES};
+                    vkCmdCopyBuffer(c, b->packets->handle, keyGeometry->handle, 1, &packet);
+                }
                 VkBufferCopy mark{size_t(layer) * b->count * 8u, (size_t(layer) * capacity + b->first) * 8u, size_t(b->count) * 8u};
                 vkCmdCopyBuffer(c, b->marks->handle, slots->handle, 1, &mark);
-                VkBufferCopy shape{size_t(b->geometry->layer(layer)) * 96u * 12u, size_t(layer) * history->chunks * 96u * 12u + size_t(b->first) * 72u, size_t(b->count) * 72u};
-                vkCmdCopyBuffer(c, b->geometry->scene.vertices->handle, history->vertices->handle, 1, &shape);
             }
+        }
         sync(c);
-        // Complete chunks attach existing BLAS references. Only the appendable
-        // partial chunk needs a mutable BLAS; every layer attaches via its TLAS.
-        uint32_t tokens = uint32_t(entry->input.size());
+        if (geometryKeyBatch && !reuseGeometryKeys)
+            rebuildGeometryKeys(c,uint32_t(entry->input.size()));
         // prepareAttentionClassAttachment allocated and relocated compact
         // entries before this command began. Reuse their existing shader ABI;
         // only blocks without a saved payload remain pending classification.
-        restoreAttentionClassAttachment(c, tokens);
-        for (uint32_t layer = 0; layer < MODEL_FULL; layer++)
-        {
-            uint32_t offset = layer * history->chunks;
-            if (tokens % 16u)
-                history->build(c, offset + tokens / 16u + 1u, true, false, offset + tokens / 16u, layer);
-            else
-                history->build(c, history->count, false, true, 0u, layer);
-        }
+        restoreAttentionClassAttachment(c, uint32_t(entry->input.size()));
     }
     void prefill(uint32_t count, uint32_t debug, uint32_t checkpointMode = 0u)
     {
@@ -1624,8 +1660,8 @@ public:
         }
         uint32_t reused = hit ? uint32_t(hit->input.size()) : 0u;
         bool addressHit = hit && reused == count && hit->addressReady && hit->stops == stops;
-        // A matched boundary carries both its shared history Tree and encoded
-        // optical field, so only the suffix is new computation.
+        // A matched boundary carries the saved K/V and optical field, so only
+        // the suffix is new computation.
         uint32_t rows = count - reused, rebuildTokens = 0u;
         uint32_t snapshotKind = hit ? (reused == count ? 1u : reused == boundary ? 2u
                                                                                  : 3u)
@@ -1651,7 +1687,6 @@ public:
         e.upload(control, initial, 32);
         inboundBytes += (rows ? count * 4u : 0u) + 40u;
         setup();
-        prepareAttachment(hit);
         e.release(e.uploadStaging);
         std::vector<std::pair<uint32_t, uint32_t>> spans;
         for (uint32_t offset = reused; offset < count;)
@@ -1675,6 +1710,7 @@ public:
             prepareStaticAttentionClassScene();
         }
         prepareAttentionClassAttachment(hit, sameLiveClasses);
+        auto nextLiveHistory = hit ? hit->blocks : decltype(liveHistoryBlocks){};
         if (attentionBackend >= 2u && rows)
         {
             uint32_t activeRows = std::min(count, workRows);
@@ -1694,6 +1730,8 @@ public:
             vkCmdFillBuffer(c, slots->handle, 0, slots->size, 0u);
             vkCmdFillBuffer(c, propagation->handle, 0, propagation->size, 0u);
             sync(c);
+            if (geometryKeyBatch)
+                rebuildGeometryKeys(c,0u);
         }
         uint32_t lastRows = 0;
         for (uint32_t batch = 0; batch < batches; batch++)
@@ -1704,7 +1742,7 @@ public:
             ResidentConfig cfg{0, lastRows, 0, position, batch, position ? 2u : 0u, offset, capacity, depth, debug, 0, 0, 0};
             forward(c, cfg);
             for (auto it = pending.upper_bound(position); it != pending.end() && it->first <= position + lastRows; it++)
-                saveBoundary(c, it->second, it->first - position - 1u, hit ? &hit->blocks : nullptr);
+                saveBoundary(c, it->second, it->first - position - 1u, nextLiveHistory);
             if (capture)
             {
                 copy(c, state, size_t(lastRows) * MODEL_D * 4, 32 + size_t(offset) * MODEL_D * 4);
@@ -1757,9 +1795,7 @@ public:
         if (stats[3])
             throw std::runtime_error("Resident prefix optical error " + std::to_string(stats[3]));
         attentionClassRestoreCopies.clear();
-        attachedBlocks.clear();
-        if (hit)
-            attachedBlocks = hit->blocks;
+        liveHistoryBlocks = std::move(nextLiveHistory);
         prefixTokens = count;
         currentGenerated.clear();
         if (replyTree)
@@ -1809,7 +1845,7 @@ public:
         std::vector<char> output;
         append(output, std::vector<double>{setupGPU, time.gpu, time.wall, ms(start), double(bool(hit)), double(reused)});
         output.insert(output.end(), static_cast<char *>(readback->map), static_cast<char *>(readback->map) + bytes);
-        append(output, std::vector<uint64_t>{workRows, batches, batches * MODEL_FULL, uint64_t(rows) * MODEL_FULL});
+        append(output, std::vector<uint64_t>{workRows, batches, 0u, uint64_t(rows) * MODEL_FULL});
         std::array<double, 2> detectorTiming{};
         if (profile)
         {
@@ -1926,7 +1962,7 @@ public:
                 prepareBoundary(entry, keys);
                 auto c = e.command();
                 begin(c);
-                saveBoundary(c, entry, 0u, &attachedBlocks);
+                saveBoundary(c, entry, 0u, liveHistoryBlocks);
                 check(vkEndCommandBuffer(c), "end output boundary capture");
                 e.submit(c);
                 vkFreeCommandBuffers(e.device, e.pool, 1, &c);
@@ -2017,7 +2053,6 @@ public:
             auto boundary = cacheEnabled ? outputBoundary() : std::shared_ptr<SharedHistoryCache::Entry>{};
             if (boundary)
             {
-                prepareAttachment(boundary);
                 bool sameLiveClasses = sameLiveAttentionClasses(boundary);
                 if (attentionBackend == 4u)
                 {
@@ -2099,7 +2134,7 @@ public:
                 throw std::runtime_error("Resident decode optical error " + std::to_string(header[3]));
             if (boundary)
             {
-                attachedBlocks = boundary->blocks;
+                liveHistoryBlocks = boundary->blocks;
                 attentionClassRestoreCopies.clear();
             }
             if (header[1] < cachedCount || header[1] > count)
@@ -2396,6 +2431,8 @@ public:
         ResidentConfig cfg{2, count, layer, 0, 0, 0, 3, capacity, depth, 4, 0, 0};
         executeMLP(c, cfg);
         vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, e.timestamps, 4u);
+        Engine::barrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         copy(c, state, size_t(count) * MODEL_D * 4u, 0);
         for (uint32_t r = 0; r < count; r++)
         {
@@ -2437,6 +2474,7 @@ public:
         add(attentionClassPipelines);
         add(detectorPipelines);
         add(geometryPipelines);
+        add(nvfp4Pipelines);
         for (auto &pair : opticalMlp)
             add(pair);
         for (auto &pair : matrixProjection)
@@ -2445,7 +2483,7 @@ public:
             add(pair);
         for (auto &pair : outputPipelines)
             add(pair);
-        for (auto p : {matrixPack, matrixAttention, fastState})
+        for (auto p : {matrixPack, matrixAttention, fastState, geometryKeyPipeline})
             if (p)
                 handles.insert(p);
         for (auto p : handles)
@@ -2499,7 +2537,7 @@ int main(int argc, char **argv)
         if (matrixRows != 4u && matrixRows != 8u && matrixRows != 16u)
             throw std::runtime_error("Matrix row tile requires 4, 8 or 16 tokens");
         Resident model(engine, argv[1], argv[2], argc <= 4 || std::stoul(argv[4]) != 0, sparse, aperture, wordTile, argc > 5 && std::string(argv[5]) == "rt_full", featureTile, readoutUnroll, readoutWords, prefillBatch, matrixRows);
-        uint32_t hello[5]{0x5254523a, model.depth, model.blocks, model.middle, model.quantization | (model.wideCooperative ? 256u : 0u) | (model.attentionBackend >= 2u ? 512u : 0u) | ((model.attentionBackend == 2u || model.attentionBackend == 4u || model.attentionBackend == 5u) ? 2048u : 0u) | (model.attentionBackend == 1u ? 1024u : 0u) | (!model.rtTransmissionMLP&&!model.geometricMLP ? 4096u : 0u) | (model.geometricMLP ? 524288u : 0u) | (model.attentionBackend==6u ? 1048576u : 0u)};
+        uint32_t hello[5]{0x5254523a, model.depth, model.blocks, model.middle, model.quantization | (model.wideCooperative ? 256u : 0u) | (model.attentionBackend >= 2u ? 512u : 0u) | ((model.attentionBackend == 2u || model.attentionBackend == 4u || model.attentionBackend == 5u) ? 2048u : 0u) | (model.attentionBackend == 1u ? 1024u : 0u) | (!model.rtTransmissionMLP&&!model.geometricMLP ? 4096u : 0u) | (model.geometricMLP ? 524288u : 0u) | (model.attentionBackend==6u ? 1048576u : 0u) | (model.nvfp4Table ? 2097152u : 0u)};
         hello[4] |= (model.detectorOrdered ? 131072u : 0u);
         std::cout.write(reinterpret_cast<char *>(hello), 20);
         std::cout.flush();

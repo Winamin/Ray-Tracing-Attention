@@ -283,7 +283,7 @@ public:
         current = buffer(size, usage, true);
         return current;
     }
-    void upload(Buffer *target, const void *data, VkDeviceSize size)
+    void upload(Buffer *target, const void *data, VkDeviceSize size, VkDeviceSize targetOffset = 0)
     {
         auto *staging = this->staging(uploadStaging, std::min<VkDeviceSize>(size, 64u * 1024u * 1024u), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         for (VkDeviceSize offset = 0; offset < size;)
@@ -292,7 +292,7 @@ public:
             std::memcpy(staging->map, static_cast<const char *>(data) + offset, bytes);
             auto c = command();
             begin(c);
-            VkBufferCopy copy{0, offset, bytes};
+            VkBufferCopy copy{0, targetOffset + offset, bytes};
             vkCmdCopyBuffer(c, staging->handle, target->handle, 1, &copy);
             barrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT);
             check(vkEndCommandBuffer(c), "end upload");

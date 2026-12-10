@@ -10,6 +10,7 @@ import numpy as np
 class ResidentRuntime:
     def __init__(self,asset,capacity=300,cache=True,routing="rt_full",aperture=.08,word_tile=32,feature_tile=8,readout_unroll=1,readout_words=4,prefill_batch=512,matrix_rows=8,attention_backend="standard",attention_block=128,attention_stats=False,mlp_backend="standard",attention_v_members=False):
         asset=Path(asset).resolve()
+        from ..compiler.formats import HISTORY_MICRO_SEGMENT
         from ..compiler.partition import ensure_partition
         self.partition=ensure_partition(asset.parent)
         config=json.loads((asset.parent/'model.json').read_text(encoding='utf8'))
@@ -50,7 +51,8 @@ class ResidentRuntime:
         except BaseException:
             self.close()
             raise
-        self.metadata={'depth':depth,'blocks':blocks,'middle':middle,'hidden_size':self.hidden_size,'quantization':config.get('precision','bf16 optical'),'context_window':capacity,'growable_tree':self.growable,'state_cache':bool(cache),'routing':routing,'route_aperture':2.0 if routing=='rt_full' else aperture,'word_tile':word_tile,'feature_tile':feature_tile,'readout_unroll':readout_unroll,'readout_words':readout_words}
+        quantization = config.get('quantization') or config.get('precision', 'bf16 optical')
+        self.metadata={'depth':depth,'blocks':blocks,'middle':middle,'hidden_size':self.hidden_size,'quantization':quantization,'context_window':capacity,'growable_tree':self.growable,'state_cache':bool(cache),'routing':routing,'route_aperture':2.0 if routing=='rt_full' else aperture,'word_tile':word_tile,'feature_tile':feature_tile,'readout_unroll':readout_unroll,'readout_words':readout_words}
         self.metadata.update(native_token_stream=magic==0x5254523a,rt_query_telemetry=magic==0x5254523a,worker=str(worker))
         self.metadata['prefill_batch']=prefill_batch
         self.metadata['matrix_rows']=matrix_rows
@@ -86,21 +88,23 @@ class ResidentRuntime:
         self.metadata['mlp_token_tile']=256 if mode&4096 and mode&256 else matrix_rows
         if not mode&4096:self.metadata['mlp_material_receipts']='shared within token tile'
         if attention_backend=='rt_geometry':
-            self.metadata.update(attention_compute='RT 2D-fragment history / pair-plane QK, geometric softmax and PV',
-                attention_rt_timing='combined QK, softmax, PV and shader operand encoding',
+            self.metadata.update(attention_compute='RT history receipts / K packet grouping / triangle QK, geometric softmax and PV',
+                attention_rt_timing='history ray queries, QK, softmax, PV and shader operand encoding',
                 detector_mode='geometry',detector_precision='fp32_triangle_intersections',
                 detector_history_policy='complete_causal_rt_micro_rays',attention_receipt_format='geometry_weights',
-                attention_full_contribution=True,geometry_history_block=32,geometry_history_coordinates_per_ray=2,
+                attention_full_contribution=True,geometry_history_block=HISTORY_MICRO_SEGMENT,geometry_history_coordinates_per_ray=0,
                 attention_projection_compute='rt_geometry',attention_value_policy='full_quantized_history')
         if mlp_backend=='rt_geometry':
             self.metadata.update(mlp_compute='rt_geometry',mlp_activation='geometric_swiglu',
                 mlp_prefill_compute='rt_geometry',mlp_decode_compute='rt_geometry',
-                mlp_material_receipts='shared full-precision weight-pair encoding within token tile')
+                mlp_material_receipts='shared input tables for tiled NVFP4 weights and radix-4 for other coefficients'
+                if mode&2097152 else 'radix-4 coefficient products')
         if attention_backend=='rt_geometry' or mlp_backend=='rt_geometry':
             self.metadata.update(geometry_arithmetic='triangle_intersection_distance',
                 geometry_exponential='4096_segment_piecewise_linear',vocabulary_compute='rt_geometry',
-                geometry_dot_method='two_coordinate_plane_fragments',geometry_pair_planes=65536,
-                geometry_pair_templates=256,geometry_pair_instances=256,
+                geometry_dot_method='nvfp4_triangle_table' if mode&2097152 else 'triangle_mantissa_radix4',
+                geometry_nvfp4_tables=bool(mode&2097152),geometry_product_triangles=1,
+                geometry_pair_planes=0,geometry_pair_templates=0,geometry_pair_instances=0,
                 geometry_timing_scope='dispatch including shader encoding and RT queries',
                 geometry_source_operations='source RMSNorm, RoPE, history packing and recurrence')
         self.metadata['source_model']=config.get('source_model')
@@ -381,7 +385,7 @@ class ResidentRuntime:
             weights=take('<f4',(rows,heads,stride)),history_packets=take('u1',(count,packet_bytes)),
             query_start=query_start,history_start=history_start,history_positions=np.arange(history_start,history_start+stride),
             gpu_ms=float(timing[0]),profile_gpu_ms={'geometry_attention':float(timing[0])},submit_wait_ms=float(timing[3]),
-            receipt_format='geometry_weights',legacy_available=False,timing_scope='combined QK, softmax and PV')
+            receipt_format='geometry_weights',legacy_available=False,timing_scope='combined history traversal, class representative selection, QK, softmax and PV')
         counters=take('<u4',(8,))
         result['geometry_queries_cumulative']={'arithmetic':int(counters[1])+(int(counters[2])<<32),'history':int(counters[3])+(int(counters[4])<<32)}
         if offset!=len(payload):raise RuntimeError('Unexpected geometry attention payload size')
@@ -399,12 +403,12 @@ class ResidentRuntime:
                     layers=[dict(layer=layer,**{name:int(value) for name,value in zip(names,row)}) for layer,row in zip(self.model_spec.full_layers,values)])
 
     def geometry_bench(self, mode=0, threads=65536):
-        """Benchmark the template field. mode 0 = one ray enumerating every template
-        plane, mode 1 = one single-hit ray per template, mode 2 = the same loop as
-        mode 1 with rays that cannot hit, which prices a bare ray issue. Returns
-        rays, hits and wall ms."""
+        """Probe the product triangle with one hit per thread (0), 256 hits (1),
+        or 256 misses (2). Return the issued ray count, hit count and wall time."""
         if self.metadata['attention_backend']!='rt_geometry' and self.metadata['mlp_backend']!='rt_geometry':
             raise ValueError('Geometry benchmark requires rt_geometry')
+        if mode not in (0,1,2) or not 0 < threads <= 0xffffffff:
+            raise ValueError('Expected a geometry probe mode 0..2 and a positive uint32 thread count')
         data=self.request(20,int(threads),debug=int(mode))
         queries,hits=struct.unpack_from('<2Q',data,0)
         wall=struct.unpack_from('<d',data,16)[0]

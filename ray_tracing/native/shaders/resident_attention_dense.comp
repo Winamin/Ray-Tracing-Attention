@@ -24,7 +24,7 @@ const uint DH=RT_ATTENTION_HEAD_DIM;
 // RT history segments remain aligned to their 16-position BLAS layout.
 // A 512-thread producer has sixteen subgroups: four KV heads, each shared by
 // four Q heads. Four positions per KV head retain the same 16*DH shared tile.
-const uint HISTORY_MICRO=16u,MICRO=4u,KV_BATCH=4u,Q_BATCH=4u;
+const uint MICRO=4u,KV_BATCH=4u,Q_BATCH=4u;
 const uint LANE_AXES=(DH+31u)/32u;
 const uint COVERAGE_WORDS=BLOCK/32u,RECORD_WORDS=8u+COVERAGE_WORDS+DH;
 const uint Q_PER_KV=RT_QUERY_WIDTH/RT_GQA_WIDTH;
@@ -116,29 +116,21 @@ void traceGroup(uint row,uint group,uint count,uint lane){
     }
     barrier();
     if(groupFailure!=0u)return;
-    uint subrays=(count+HISTORY_MICRO-1u)/HISTORY_MICRO;
+    uint subrays=(count+RT_HISTORY_MICRO_SEGMENT-1u)/RT_HISTORY_MICRO_SEGMENT;
     if(lane<subrays){
-        uint rayFirst=first+lane*HISTORY_MICRO,rayCount=min(HISTORY_MICRO,count-lane*HISTORY_MICRO);
-        vec3 origin=historyOrigin,direction=historyDirection;
-        origin.z-=4.0*float(time)+2.0;
-        origin+=direction*(4.0*float(rayFirst)/direction.z);
+        uint rayFirst=first+lane*RT_HISTORY_MICRO_SEGMENT,rayCount=min(RT_HISTORY_MICRO_SEGMENT,count-lane*RT_HISTORY_MICRO_SEGMENT);
+        vec3 direction=historyDirection;
+        vec3 origin=historyRayOrigin(historyOrigin,direction,rayFirst);
         atomicAdd(rayInitializations,1u);
         rayQueryInitializeEXT(receiptRay,historyAS[0],gl_RayFlagsNoOpaqueEXT|gl_RayFlagsCullBackFacingTrianglesEXT,
-            1u,origin,.00001,direction,4.0*float(rayCount)/direction.z);
+            1u,origin,.00001,direction,RT_HISTORY_PLANE_STEP*float(rayCount)/direction.z);
         while(rayQueryProceedEXT(receiptRay)){
             if(rayQueryGetIntersectionTypeEXT(receiptRay,false)!=gl_RayQueryCandidateIntersectionTriangleEXT)continue;
-            uint primitive=rayQueryGetIntersectionPrimitiveIndexEXT(receiptRay,false);
-            uint owner=rayQueryGetIntersectionInstanceCustomIndexEXT(receiptRay,false);
-            uint slot=(owner&RT_SLOT_MASK)+primitive/2u;
-            if(primitive>=32u||slot>=cfg.capacity){attentionFailure();continue;}
-            // historyAS[0] is bound to this layer's fullIndex() TLAS. Only the
-            // slot identity is carried in its instanceCustomIndex.
-            uint global=parameters[blockBase()+41u]*cfg.capacity+slot;
-            if(global>=uint(slots.length())){attentionFailure();continue;}
-            uint age=slots[global].x;
-            if(age>time||age<cfg.checkpoint||time-age>=cfg.capacity||slot!=age%cfg.capacity){attentionFailure();continue;}
-            uint relative=time-age;
-            if(relative<rayFirst||relative>=rayFirst+rayCount){attentionFailure();continue;}
+            uint offset=rayQueryGetIntersectionPrimitiveIndexEXT(receiptRay,false)/RT_HISTORY_PLANE_TRIANGLES;
+            if(offset>=rayCount){attentionFailure();continue;}
+            uint relative=rayFirst+offset,age=time-relative;
+            uint global=parameters[blockBase()+41u]*cfg.capacity+age%cfg.capacity;
+            if(global>=uint(slots.length())||slots[global].x!=age){attentionFailure();continue;}
             uint local=relative-first,word=local/32u,bit=1u<<(local%32u);
             if((atomicOr(coverage[word],bit)&bit)!=0u)continue;
             localSlots[local]=global;atomicAdd(uniqueHits,1u);
