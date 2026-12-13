@@ -19,10 +19,7 @@ shared uint groupFailure,valueInvalid;
 shared vec4 valueMaximum,valueReference;
 #include "resident_attention_local_common.glsl"
 
-void accurateAdd4(inout vec4 sum,inout vec4 correction,vec4 value){
-    precise vec4 adjusted=value-correction,next=sum+adjusted;
-    correction=(next-sum)-adjusted;sum=next;
-}
+
 uint weightAddress(uint at,uint j,uint head){return at+head*RECORD_WORDS+WEIGHT_OFFSET+j;}
 vec4 weight4(uint at,uint j,bvec4 headEnabled){
     vec4 result=vec4(0.0);

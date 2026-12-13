@@ -7,7 +7,20 @@ from .spec import ModelSpec
 from .formats import NVFP4
 
 
-class GGUFSource:
+class ModelSource:
+    """Common tensor helpers implemented in terms of each adapter's storage API."""
+
+    norm_offset = 0.0
+
+    def has(self, name):
+        return self.actual(name) in self.tensors
+
+    def norm(self, name):
+        values = self.floating(name)
+        return values + self.norm_offset if self.norm_offset else values
+
+
+class GGUFSource(ModelSource):
     def __init__(self, path):
         from gguf import GGUFReader, GGMLQuantizationType
         self.path=Path(path).resolve()
@@ -73,7 +86,6 @@ class GGUFSource:
     def actual(self,name):
         if name in self.row_slices:return self.row_slices[name][0]
         return 'token_embd.weight' if name=='output.weight' and name not in self.tensors else name
-    def has(self,name): return self.actual(name) in self.tensors
     def shape(self,name):
         shape=tuple(map(int,self.tensors[self.actual(name)].shape[::-1]))
         if name not in self.row_slices:return shape
@@ -90,10 +102,9 @@ class GGUFSource:
         from gguf.quants import dequantize
         t,data=self._data(name)
         return dequantize(data,t.tensor_type).reshape(self.shape(name)).astype(np.float32)
-    def norm(self,name): return self.floating(name)
 
 
-class SafetensorsSource:
+class SafetensorsSource(ModelSource):
     def __init__(self,path):
         self.path=Path(path).resolve();raw=json.loads((self.path/'config.json').read_text(encoding='utf8'))
         cfg=raw.get('text_config',raw);arch=cfg.get('model_type','')
@@ -137,7 +148,6 @@ class SafetensorsSource:
             'ssm_beta.weight':'linear_attn.in_proj_b.weight','ssm_alpha.weight':'linear_attn.in_proj_a.weight',
             'ssm_dt.bias':'linear_attn.dt_bias','ssm_a':'linear_attn.A_log','ssm_norm.weight':'linear_attn.norm.weight'}
         return base+mappings[suffix]
-    def has(self,name): return self.actual(name) in self.tensors
     def shape(self,name): return tuple(self.tensors[self.actual(name)][2]['shape'])
     def packed(self,name):
         file,offset,item=self.tensors[self.actual(name)];start,end=item['data_offsets']
@@ -149,7 +159,6 @@ class SafetensorsSource:
         raw,code,_=self.packed(name)
         value=(raw.view('<u2').astype('<u4')<<16).view('<f4') if code==30 else raw.view('<f2' if code==1 else '<f4').astype('<f4')
         return value.reshape(self.shape(name))
-    def norm(self,name): return self.floating(name)+self.norm_offset
 
 
 def open_source(path):

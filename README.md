@@ -218,7 +218,7 @@ Ray Tracing Attention/
   rt_chat.cmd / rt_compile.cmd  Windows entry points
   ray_tracing/
     compiler/                   Source-weight adapters, specs, translation, and builds
-    runtime/                    Native protocol, tokenization, chat, and live status
+    runtime/                    CLI entry, chat session, console, runtime protocol and telemetry
     native/src/                 Vulkan engine, geometry scenes, shared causal cache
     native/shaders/             RT arithmetic fields and model shaders
     native/include/             Vulkan headers

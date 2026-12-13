@@ -36,7 +36,4 @@ uint splitChunkAddress(uint group,uint chunk,uint head,uint axis){
     uint records=groupCount(0u)*headCount();
     return records*RECORD_WORDS+(recordIndex(0u,group,head)*CHUNKS+chunk)*DH+axis;
 }
-void accurateAdd4(inout vec4 sum,inout vec4 correction,vec4 value){
-    precise vec4 adjusted=value-correction,next=sum+adjusted;
-    correction=(next-sum)-adjusted;sum=next;
-}
+

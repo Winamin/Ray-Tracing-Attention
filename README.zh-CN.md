@@ -219,7 +219,7 @@ Ray Tracing Attention/
   rt_chat.cmd / rt_compile.cmd  Windows 入口
   ray_tracing/
     compiler/                   源权重适配器、规格、转译与构建
-    runtime/                    原生协议、分词、对话与实时状态
+    runtime/                    CLI 入口、对话会话、终端显示、原生协议与遥测
     native/src/                 Vulkan 引擎、几何场景、共享因果缓存
     native/shaders/             RT 算术场与模型 Shader
     native/include/             Vulkan 头文件

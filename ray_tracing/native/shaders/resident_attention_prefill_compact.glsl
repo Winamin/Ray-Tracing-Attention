@@ -14,12 +14,14 @@ shared uint keyMap[KV_BATCH*DH],valueMap[KV_BATCH*DH];
 shared uint keyDimensions[KV_BATCH],valueDimensions[KV_BATCH];
 shared uint keyNeeded[KV_BATCH];
 
-uint hashWord(uint h,uint x){return (h^x)*16777619u;}
-uvec2 packetWord(uint slot,uint pair){return keyGeometry[slot*(HISTORY_RECORD_BYTES/8u)+pair];}
-bool samePacket(uint a,uint b){
-    for(uint i=0u;i<HISTORY_RECORD_BYTES/8u;i++)if(any(notEqual(packetWord(a,i),packetWord(b,i))))return false;
-    return true;
-}
+const uint MAP_WORDS=(DH+3u)/4u;
+const uint MASK_WORDS=(DH+31u)/32u;
+const uint MAP_OFFSET=16u+COVERAGE_WORDS;
+const uint MASK_OFFSET=MAP_OFFSET+MAP_WORDS;
+const uint U_OFFSET=MASK_OFFSET+MASK_WORDS;
+uvec3 coordinateSignature(uint slot,uint channel,bool content);
+#include "resident_attention_compact_common.glsl"
+
 void compactTokens(uint count,uint lane){
 #if GRAPH_BUCKETS
     for(uint i=lane;i<HASH_BUCKETS*COVERAGE_WORDS;i+=gl_WorkGroupSize.x)candidateBits[i]=0u;
@@ -61,18 +63,7 @@ uvec3 coordinateSignature(uint slot,uint channel,bool content){
     uint axis=sharedAxis(channel);
     return uvec3(classParent(classWord(slot,axis/DH,axis%DH,content)),0u,0u);
 }
-bool sameColumn(uint kv,uint a,uint b,bool content){
-    uint base=kv*Q_PER_KV*DH;
-    for(uint i=0u;i<tokenCount;i++){
-        uint slot=localSlots[tokenList[i]];
-#ifdef RT_LOCAL_CLASSES
-        if(classParent(classWord(slot,kv,a,content))!=classParent(classWord(slot,kv,b,content)))return false;
-#else
-        if(any(notEqual(coordinateSignature(slot,base+a,content),coordinateSignature(slot,base+b,content))))return false;
-#endif
-    }
-    return true;
-}
+
 void compactDimensions(uint row,uint kvBase,uint kvHeads,uint lane){
     if(lane<KV_BATCH){
         bool needed=false;
@@ -142,17 +133,4 @@ void compactDimensions(uint row,uint kvBase,uint kvHeads,uint lane){
         keyDimensions[lane]=keyNeeded[lane]!=0u?nk:0u;valueDimensions[lane]=nv;
     }
     barrier();
-}
-uint valueRank(uint kv,uint axis){uint rank=0u;for(uint a=0u;a<axis;a++)rank+=uint(valueMap[kv*DH+a]==a);return rank;}
-const uint MAP_WORDS=(DH+3u)/4u;
-const uint MASK_WORDS=(DH+31u)/32u;
-const uint MAP_OFFSET=16u+COVERAGE_WORDS;
-const uint MASK_OFFSET=MAP_OFFSET+MAP_WORDS;
-const uint U_OFFSET=MASK_OFFSET+MASK_WORDS;
-uint receiptAxis(uint at,uint axis){return (attentionReceipts[at+MAP_OFFSET+axis/4u]>>((axis%4u)*8u))&255u;}
-uint receiptRank(uint at,uint axis){
-    uint rank=0u;
-    for(uint w=0u;w<axis/32u;w++)rank+=bitCount(attentionReceipts[at+MASK_OFFSET+w]);
-    uint bit=axis%32u;uint mask=bit==0u?0u:((1u<<bit)-1u);
-    return rank+bitCount(attentionReceipts[at+MASK_OFFSET+axis/32u]&mask);
 }
