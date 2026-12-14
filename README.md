@@ -1,7 +1,7 @@
 # Ray Tracing Attention
 
 [English](README.md) | [简体中文](README.zh-CN.md)|[BuildModel](COMPILER.md)
-![rt_geometry inference workflow](docs/images/ray_tracing_attention_workflow.png)
+![rt_function inference workflow](docs/images/ray_tracing_attention_workflow.png)
 
 *Panel b illustrates the original paired-plane arithmetic. The current projection uses the mantissa triangle described below.*
 
@@ -9,11 +9,11 @@
 
 Ray Tracing Attention (RTA) is a Vulkan inference stack for large language models. Its compiler reads GGUF and Hugging Face safetensors and supports Q4_K, Q6_K, NVFP4, BF16, FP16, and F32 coefficients. Packed NVFP4 projections retain their scale and value bits when tiled during export. Selected tensors can also be converted to FP16. Zero-training translation and native generation have been verified on QwenFlash 9B and Qwen3.5 2B using the default backends.
 
-The `rt_geometry` backend uses a reusable arithmetic BVH. For tiled NVFP4 projections it builds one product table per input vector. Every output row reads the same table, and projections with the same input can share it. Install the compiler extra before compiling the model.
+The `rt_function` backend uses a reusable arithmetic BVH. For tiled NVFP4 projections it builds one product table per input vector. Every output row reads the same table, and projections with the same input can share it. Install the compiler extra before compiling the model.
 
 ```powershell
 rt-compile "path/to/QwenPaw-Flash-9B-NVFP4.gguf" --output .local/models/qwenpaw-nvfp4
-rt-chat --asset .local/models/qwenpaw-nvfp4/optical_model.bin --attention-backend rt_geometry --mlp-backend rt_geometry
+rt-chat --asset .local/models/qwenpaw-nvfp4/optical_model.bin --attention-backend rt_function --mlp-backend rt_function
 ```
 
 The default backend is `standard`. Attention and MLP can be selected independently; either geometric choice also enables the geometric LM Head.
@@ -59,7 +59,7 @@ The generic `rtDotPair` path serves dynamic coefficients and existing packages. 
 
 ## One layer's path
 
-![rt_geometry attention and MLP operators](docs/images/ray_tracing_attention_layer_detail.png)
+![rt_function attention and MLP operators](docs/images/ray_tracing_attention_layer_detail.png)
 
 For a full-attention layer with both geometry backends selected:
 
@@ -116,7 +116,7 @@ rt-compile "path/to/model.gguf" --output .local/models/chat-f16 --fp16 --fp16-sc
 rt-chat --prompt "write a Python binary search function" --max-tokens 256
 rt-chat --prompt-file task.txt --jsonl
 rt-chat --capacity 1024 --profile --no-cache
-rt-chat --attention-backend rt_geometry --mlp-backend rt_geometry
+rt-chat --attention-backend rt_function --mlp-backend rt_function
 ```
 
 `--activate` sets the machine-default model; `RT_MODEL` points to a model directory and `RT_HOME` to the local asset and build-cache directory. Native builds are reused by model spec and source fingerprint. The default generation budget is **65536 tokens**.
@@ -125,18 +125,18 @@ rt-chat --attention-backend rt_geometry --mlp-backend rt_geometry
 
 Both backends used the same compiled QwenPaw-Flash-9B NVFP4 model and prompt on a GeForce RTX 5060 Ti with NVIDIA driver 621.47. Each request prefilled 24 tokens and generated 16 with caching disabled. The table reports the median of three warm replays after the initial request. Request throughput covers prefill and generation.
 
-| Metric | `rt_geometry` attention and MLP | `standard` attention and MLP |
+| Metric | `rt_function` attention and MLP | `standard` attention and MLP |
 |---|---:|---:|
 | GPU prefill (ms) | 232.99 | 115.51 |
 | GPU decode (token/s) | 46.81 | 9.05 |
 | Request throughput (token/s) | 26.71 | 8.45 |
 
-Each backend returned the same sequence on all its runs. The two sequences matched for the first three generated tokens, then diverged at token four (`98435` for `rt_geometry`, `96050` for `standard`).
+Each backend returned the same sequence on all its runs. The two sequences matched for the first three generated tokens, then diverged at token four (`98435` for `rt_function`, `96050` for `standard`).
 
 Point `--asset` to the compiled NVFP4 model. Repeat with `$backend` set to `standard` for the comparison.
 
 ```powershell
-$backend = "rt_geometry"
+$backend = "rt_function"
 rt-chat --asset "path/to/compiled-nvfp4/optical_model.bin" --attention-backend $backend --mlp-backend $backend `
     --capacity 512 --prefill-batch 512 --prefill-matrix-rows 8 --batch 16 --max-tokens 16 `
     --no-cache --no-stream --no-live --no-log --json --benchmark 3 --prompt "用三句话解释为什么三角形求交可以代替乘法。"
@@ -144,7 +144,7 @@ rt-chat --asset "path/to/compiled-nvfp4/optical_model.bin" --attention-backend $
 
 ## Historical Q4_K / Q6_K measurements
 
-The first table was published in `5af3e3f` for the 9B Q4_K / Q6_K model on an RTX 5060 Ti and carried forward in `d8e86c2`. These runs predate the NVFP4 `rt_geometry` implementation. Plain generation measures GPU decode. Tree replay streams an already verified reply from the cache.
+The first table was published in `5af3e3f` for the 9B Q4_K / Q6_K model on an RTX 5060 Ti and carried forward in `d8e86c2`. These runs predate the NVFP4 `rt_function` implementation. Plain generation measures GPU decode. Tree replay streams an already verified reply from the cache.
 
 | Workload | Measured result |
 |---|---:|

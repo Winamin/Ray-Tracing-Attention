@@ -1,6 +1,6 @@
 #ifndef RT_GEOMETRY_TRIANGLE_GLSL
 #define RT_GEOMETRY_TRIANGLE_GLSL
-#include "../src/rt_geometry_layout.hpp"
+#include "../src/rt_function_layout.hpp"
 
 // Field 4 is the right triangle (0,0,0), (L,0,0), (0,L,0).
 // One perpendicular ray returns three independent products for positive mantissas.

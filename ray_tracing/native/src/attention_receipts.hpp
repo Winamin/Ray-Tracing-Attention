@@ -15,7 +15,7 @@ inline uint32_t attentionBackendCode(const char *name)
         return 4u;
     if (value == "grouped_rt_tc")
         return 5u;
-    if (value == "rt_geometry")
+    if (value == "rt_function")
         return 6u;
     throw std::runtime_error("Unknown attention backend");
 }

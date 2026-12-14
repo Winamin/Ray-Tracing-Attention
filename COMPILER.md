@@ -31,7 +31,7 @@ Use a separate output directory for the packed NVFP4 asset and pass its `optical
 
 ```powershell
 rt-compile "path/to/QwenPaw-Flash-9B-NVFP4.gguf" --output .local/models/qwenpaw-nvfp4
-rt-chat --asset .local/models/qwenpaw-nvfp4/optical_model.bin --attention-backend rt_geometry --mlp-backend rt_geometry
+rt-chat --asset .local/models/qwenpaw-nvfp4/optical_model.bin --attention-backend rt_function --mlp-backend rt_function
 ```
 
 GGML tensor type 40 holds 64 E2M1 weights in 36 bytes. Its first 32-bit word contains four UE4M3 scales, one per 16 weights. The other eight words contain the weight nibbles. The compiler accepts unit tensor-wide scales. It reads separate projection tensors as well as row-concatenated Q/K/V, recurrent QKV/gate, and recurrent beta/alpha.

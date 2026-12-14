@@ -371,7 +371,7 @@ void executeGeometryWord(VkCommandBuffer c,ResidentConfig cfg)
 
 void geometryBench(uint32_t threads,uint32_t mode)
 {
-    if(!geometrySpace)throw std::runtime_error("Geometry benchmark requires rt_geometry");
+    if(!geometrySpace)throw std::runtime_error("Geometry benchmark requires rt_function");
     if(!threads)threads=65536u;
     uint32_t totalGroups = threads / 128u + uint32_t(threads % 128u != 0u);
     auto c=e.command();begin(c);
@@ -397,7 +397,7 @@ void geometryBench(uint32_t threads,uint32_t mode)
 
 void geometryStatistics()
 {
-    if(!geometrySpace)throw std::runtime_error("Geometry statistics require rt_geometry");
+    if(!geometrySpace)throw std::runtime_error("Geometry statistics require rt_function");
     auto counters=e.download<uint32_t>(geometryStatus,8u);
     uint64_t queries=uint64_t(counters[1])|(uint64_t(counters[2])<<32u);
     uint64_t historyQueries=uint64_t(counters[3])|(uint64_t(counters[4])<<32u);

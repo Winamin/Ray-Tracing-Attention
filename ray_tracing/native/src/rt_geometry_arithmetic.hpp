@@ -1,6 +1,6 @@
 #pragma once
 #include "optical_geometry.hpp"
-#include "rt_geometry_layout.hpp"
+#include "rt_function_layout.hpp"
 
 class RTArithmeticSpace
 {

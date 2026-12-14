@@ -211,7 +211,7 @@ RTPreparedPair rtPreparePair(float first,float second) {
     return RTPreparedPair(digits,ivec2(a.exponent,b.exponent),bits);
 }
 
-#include "rt_geometry_triangle.glsl"
+#include "rt_function_triangle.glsl"
 
 // Dynamic weights and earlier assets retain their original eight-bit coefficient.
 // Each base-four digit selects one of {0, m, 2m, 3m}.

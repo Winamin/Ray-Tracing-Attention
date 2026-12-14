@@ -10,7 +10,7 @@ layout(constant_id=1) const uint tokenRows=8u;
 uint rtLocalQueries=0u;
 uint localHistoryQueries=0u;
 #define RT_GEOMETRY_LOCAL_COUNTER
-#include "rt_geometry_arithmetic.glsl"
+#include "rt_function_arithmetic.glsl"
 #include "resident_geometry_coefficients.glsl"
 #include "resident_geometry_projection_store.glsl"
 

@@ -18,11 +18,11 @@ class ResidentRuntime:
         from ..compiler.build import build
         spec=asset_spec(asset.parent)
         self.model_spec=spec
-        if attention_backend not in ('standard','standard_fp32','grouped_rt','grouped_rt_dense','grouped_rt_local','grouped_rt_tc','rt_geometry'):
+        if attention_backend not in ('standard','standard_fp32','grouped_rt','grouped_rt_dense','grouped_rt_local','grouped_rt_tc','rt_function'):
             raise ValueError('Unknown attention backend')
         if attention_backend=='grouped_rt_local' and spec.attention_head_dim!=256:
             raise ValueError('grouped_rt_local requires a 256-dimensional attention head')
-        if mlp_backend not in ('standard','rt_transmission','rt_geometry'):
+        if mlp_backend not in ('standard','rt_transmission','rt_function'):
             raise ValueError('Unknown MLP backend')
         if attention_block not in (128,256,512):raise ValueError('Attention block must be 128, 256 or 512')
         self.hidden_size=spec.hidden_size
@@ -43,9 +43,9 @@ class ResidentRuntime:
         try:
             magic,depth,blocks,middle,mode=struct.unpack('<5I',self.read(20))
             if magic not in (0x52545239,0x5254523a):raise RuntimeError('Resident optical protocol mismatch')
-            if attention_backend in ('grouped_rt','grouped_rt_dense','grouped_rt_local','grouped_rt_tc','rt_geometry') and not mode&512:raise RuntimeError('Worker did not activate the requested RT attention')
-            if attention_backend=='rt_geometry' and not mode&1048576:raise RuntimeError('Worker did not activate geometry attention')
-            if mlp_backend=='rt_geometry' and not mode&524288:raise RuntimeError('Worker did not activate geometry MLP')
+            if attention_backend in ('grouped_rt','grouped_rt_dense','grouped_rt_local','grouped_rt_tc','rt_function') and not mode&512:raise RuntimeError('Worker did not activate the requested RT attention')
+            if attention_backend=='rt_function' and not mode&1048576:raise RuntimeError('Worker did not activate geometry attention')
+            if mlp_backend=='rt_function' and not mode&524288:raise RuntimeError('Worker did not activate geometry MLP')
             if attention_backend=='standard_fp32' and not mode&1024:raise RuntimeError('Worker did not activate FP32 attention')
             if (mlp_backend=='standard')!=bool(mode&4096):raise RuntimeError('Worker did not activate the requested MLP backend')
         except BaseException:
@@ -87,21 +87,21 @@ class ResidentRuntime:
         self.metadata['mlp_decode_compute']='subgroup' if mode&4096 else 'rt_transmission'
         self.metadata['mlp_token_tile']=256 if mode&4096 and mode&256 else matrix_rows
         if not mode&4096:self.metadata['mlp_material_receipts']='shared within token tile'
-        if attention_backend=='rt_geometry':
+        if attention_backend=='rt_function':
             self.metadata.update(attention_compute='RT history receipts / K packet grouping / triangle QK, geometric softmax and PV',
                 attention_rt_timing='history ray queries, QK, softmax, PV and shader operand encoding',
                 detector_mode='geometry',detector_precision='fp32_triangle_intersections',
                 detector_history_policy='complete_causal_rt_micro_rays',attention_receipt_format='geometry_weights',
                 attention_full_contribution=True,geometry_history_block=HISTORY_MICRO_SEGMENT,geometry_history_coordinates_per_ray=0,
-                attention_projection_compute='rt_geometry',attention_value_policy='full_quantized_history')
-        if mlp_backend=='rt_geometry':
-            self.metadata.update(mlp_compute='rt_geometry',mlp_activation='geometric_swiglu',
-                mlp_prefill_compute='rt_geometry',mlp_decode_compute='rt_geometry',
+                attention_projection_compute='rt_function',attention_value_policy='full_quantized_history')
+        if mlp_backend=='rt_function':
+            self.metadata.update(mlp_compute='rt_function',mlp_activation='geometric_swiglu',
+                mlp_prefill_compute='rt_function',mlp_decode_compute='rt_function',
                 mlp_material_receipts='shared input tables for tiled NVFP4 weights and radix-4 for other coefficients'
                 if mode&2097152 else 'radix-4 coefficient products')
-        if attention_backend=='rt_geometry' or mlp_backend=='rt_geometry':
+        if attention_backend=='rt_function' or mlp_backend=='rt_function':
             self.metadata.update(geometry_arithmetic='triangle_intersection_distance',
-                geometry_exponential='4096_segment_piecewise_linear',vocabulary_compute='rt_geometry',
+                geometry_exponential='4096_segment_piecewise_linear',vocabulary_compute='rt_function',
                 geometry_dot_method='nvfp4_triangle_table' if mode&2097152 else 'triangle_mantissa_radix4',
                 geometry_nvfp4_tables=bool(mode&2097152),geometry_product_triangles=1,
                 geometry_pair_planes=0,geometry_pair_templates=0,geometry_pair_instances=0,
@@ -282,7 +282,7 @@ class ResidentRuntime:
         result={'output':values[:count].reshape(len(inputs),self.hidden_size),'activation':values[count:].reshape(len(inputs),self.metadata['middle']),'feature_hits':np.frombuffer(payload,'<u4',count=len(inputs),offset=size*4).copy()}
         offset=size*4+len(inputs)*4
         if len(payload)>=offset+24:
-            names=('setup','gate_up','down') if self.metadata['mlp_backend']=='standard' else ('setup','geometry_gate_up','geometry_down') if self.metadata['mlp_backend']=='rt_geometry' else ('setup','rt_gate_up','rt_down')
+            names=('setup','gate_up','down') if self.metadata['mlp_backend']=='standard' else ('setup','geometry_gate_up','geometry_down') if self.metadata['mlp_backend']=='rt_function' else ('setup','rt_gate_up','rt_down')
             result['profile_gpu_ms']=dict(zip(names,map(float,np.frombuffer(payload,'<f8',count=3,offset=offset))))
         return result
 
@@ -373,7 +373,7 @@ class ResidentRuntime:
     def _geometry_attention_result(self,payload,q,k,query_start,history_start):
         spec=self.model_spec
         magic,rows,count,heads,kv_heads,dimension,packet_bytes,block,stride,records,legacy,error=struct.unpack_from('<12I',payload)
-        if self.metadata['attention_backend']!='rt_geometry' or (rows,count,heads,kv_heads,dimension,packet_bytes)!=(len(q),len(k),spec.attention_heads,spec.kv_heads,spec.attention_head_dim,spec.history_bytes):
+        if self.metadata['attention_backend']!='rt_function' or (rows,count,heads,kv_heads,dimension,packet_bytes)!=(len(q),len(k),spec.attention_heads,spec.kv_heads,spec.attention_head_dim,spec.history_bytes):
             raise RuntimeError('Geometry attention diagnostic protocol mismatch')
         if error:raise RuntimeError(f'Geometry attention error {error}')
         timing=np.frombuffer(payload,'<f8',count=4,offset=48);offset=80
@@ -405,8 +405,8 @@ class ResidentRuntime:
     def geometry_bench(self, mode=0, threads=65536):
         """Probe the product triangle with one hit per thread (0), 256 hits (1),
         or 256 misses (2). Return the issued ray count, hit count and wall time."""
-        if self.metadata['attention_backend']!='rt_geometry' and self.metadata['mlp_backend']!='rt_geometry':
-            raise ValueError('Geometry benchmark requires rt_geometry')
+        if self.metadata['attention_backend']!='rt_function' and self.metadata['mlp_backend']!='rt_function':
+            raise ValueError('Geometry benchmark requires rt_function')
         if mode not in (0,1,2) or not 0 < threads <= 0xffffffff:
             raise ValueError('Expected a geometry probe mode 0..2 and a positive uint32 thread count')
         data=self.request(20,int(threads),debug=int(mode))
@@ -416,8 +416,8 @@ class ResidentRuntime:
 
     def geometry_statistics(self):
         """Actual cumulative arithmetic/history queries and resident BVH payload."""
-        if self.metadata['attention_backend']!='rt_geometry' and self.metadata['mlp_backend']!='rt_geometry':
-            raise ValueError('Geometry statistics require rt_geometry')
+        if self.metadata['attention_backend']!='rt_function' and self.metadata['mlp_backend']!='rt_function':
+            raise ValueError('Geometry statistics require rt_function')
         data=np.frombuffer(self.request(19,0),'<u8')
         return dict(zip(('arithmetic_queries','history_micro_rays','space_bytes','score_workspace_bytes',
                          'exponential_segments','space_builds','score_stride','score_rows','error'),map(int,data)))

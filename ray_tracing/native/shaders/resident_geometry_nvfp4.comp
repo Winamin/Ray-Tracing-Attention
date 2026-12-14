@@ -11,7 +11,7 @@ layout(std430, binding=57) buffer GeometryFP4Partials { float fp4Partials[]; };
 shared uint fp4WideTiles[RT_PRODUCT_COORDINATES];
 uint rtLocalQueries = 0u;
 #define RT_GEOMETRY_LOCAL_COUNTER
-#include "rt_geometry_arithmetic.glsl"
+#include "rt_function_arithmetic.glsl"
 #include "resident_geometry_projection_store.glsl"
 
 struct Projection {

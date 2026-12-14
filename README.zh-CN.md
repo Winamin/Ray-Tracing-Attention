@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-![rt_geometry 推理流程](docs/images/ray_tracing_attention_workflow.png)
+![rt_function 推理流程](docs/images/ray_tracing_attention_workflow.png)
 
 *图中 b 展示早期的双系数平面实现。当前投影使用下文的尾数三角形。*
 
@@ -10,11 +10,11 @@
 
 Ray Tracing Attention（RTA）是面向大语言模型的 Vulkan 推理栈。统一编译器读取 GGUF 和 Hugging Face safetensors，支持 Q4_K、Q6_K、NVFP4、BF16、FP16 和 F32 系数。NVFP4 投影在导出时按行分块，保留原始权重码和尺度。指定张量也可导出为 FP16。QwenFlash 9B 与 Qwen3.5 2B 的零训练转译和原生生成已在默认后端验证。
 
-`rt_geometry` 后端复用一套算术 BVH。对于分块存储的 NVFP4 投影，每个输入向量建一次乘积表，所有输出行都可复用。输入相同的投影也可共用一张表。按下文安装编译依赖后，可用以下命令运行 NVFP4 模型。
+`rt_function` 后端复用一套算术 BVH。对于分块存储的 NVFP4 投影，每个输入向量建一次乘积表，所有输出行都可复用。输入相同的投影也可共用一张表。按下文安装编译依赖后，可用以下命令运行 NVFP4 模型。
 
 ```powershell
 rt-compile "path/to/QwenPaw-Flash-9B-NVFP4.gguf" --output .local/models/qwenpaw-nvfp4
-rt-chat --asset .local/models/qwenpaw-nvfp4/optical_model.bin --attention-backend rt_geometry --mlp-backend rt_geometry
+rt-chat --asset .local/models/qwenpaw-nvfp4/optical_model.bin --attention-backend rt_function --mlp-backend rt_function
 ```
 
 默认后端为 `standard`。Attention 和 MLP 可分别选择，任一侧启用几何路径时也会启用几何 LM Head。
@@ -60,7 +60,7 @@ $$
 
 ## 单层的执行路径
 
-![rt_geometry 的 Attention 与 MLP 算子](docs/images/ray_tracing_attention_layer_detail.png)
+![rt_function 的 Attention 与 MLP 算子](docs/images/ray_tracing_attention_layer_detail.png)
 
 对同时选择两个几何后端的完整注意力层：
 
@@ -117,7 +117,7 @@ rt-compile "path/to/model.gguf" --output .local/models/chat-f16 --fp16 --fp16-sc
 rt-chat --prompt "请写一个 Python 二分查找函数" --max-tokens 256
 rt-chat --prompt-file task.txt --jsonl
 rt-chat --capacity 1024 --profile --no-cache
-rt-chat --attention-backend rt_geometry --mlp-backend rt_geometry
+rt-chat --attention-backend rt_function --mlp-backend rt_function
 ```
 
 `--activate` 设置本机默认模型；`RT_MODEL` 指定模型目录，`RT_HOME` 指定本地资产与编译缓存目录。原生构建按模型规格和源码指纹复用。默认生成预算为 **65536 token**。
@@ -126,18 +126,18 @@ rt-chat --attention-backend rt_geometry --mlp-backend rt_geometry
 
 两组使用同一份已编译的 QwenPaw-Flash-9B NVFP4 模型和同一条提示词，显卡为 GeForce RTX 5060 Ti，NVIDIA 驱动版本为 621.47。每轮预填充 24 个 token，生成 16 个 token，关闭缓存。表中取首轮之后三次重放的中位数。请求吞吐覆盖预填充和生成。
 
-| 指标 | Attention 和 MLP 均为 `rt_geometry` | Attention 和 MLP 均为 `standard` |
+| 指标 | Attention 和 MLP 均为 `rt_function` | Attention 和 MLP 均为 `standard` |
 |---|---:|---:|
 | GPU 预填充（ms） | 232.99 | 115.51 |
 | GPU 解码（token/s） | 46.81 | 9.05 |
 | 请求吞吐（token/s） | 26.71 | 8.45 |
 
-同一后端每次运行生成的序列一致。两组的前 3 个生成 token 相同，第 4 个开始不同（`rt_geometry` 为 `98435`，`standard` 为 `96050`）。
+同一后端每次运行生成的序列一致。两组的前 3 个生成 token 相同，第 4 个开始不同（`rt_function` 为 `98435`，`standard` 为 `96050`）。
 
 将 `--asset` 指向编译后的 NVFP4 模型。将 `$backend` 改为 `standard` 后重复运行，即可获得对照结果。
 
 ```powershell
-$backend = "rt_geometry"
+$backend = "rt_function"
 rt-chat --asset "path/to/compiled-nvfp4/optical_model.bin" --attention-backend $backend --mlp-backend $backend `
     --capacity 512 --prefill-batch 512 --prefill-matrix-rows 8 --batch 16 --max-tokens 16 `
     --no-cache --no-stream --no-live --no-log --json --benchmark 3 --prompt "用三句话解释为什么三角形求交可以代替乘法。"
@@ -145,7 +145,7 @@ rt-chat --asset "path/to/compiled-nvfp4/optical_model.bin" --attention-backend $
 
 ## Q4_K / Q6_K 历史实测
 
-第一张表最早发布于 `5af3e3f`，在 `d8e86c2` 沿用，使用 RTX 5060 Ti 和 9B Q4_K / Q6_K 模型。测量时间早于 NVFP4 `rt_geometry` 实现。普通生成统计 GPU 解码，Tree 重放统计从缓存逐 token 返回已验证回复的速度。
+第一张表最早发布于 `5af3e3f`，在 `d8e86c2` 沿用，使用 RTX 5060 Ti 和 9B Q4_K / Q6_K 模型。测量时间早于 NVFP4 `rt_function` 实现。普通生成统计 GPU 解码，Tree 重放统计从缓存逐 token 返回已验证回复的速度。
 
 | 工作负载 | 实测结果 |
 |---|---:|

@@ -1,5 +1,5 @@
 #include "resident_dimensions.glsl"
-#include "../src/rt_geometry_layout.hpp"
+#include "../src/rt_function_layout.hpp"
 #extension GL_EXT_ray_query : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x=128,local_size_x_id=4) in;

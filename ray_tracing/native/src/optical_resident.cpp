@@ -6,7 +6,7 @@
 #include "mlp_geometry.hpp"
 #include "attention_receipts.hpp"
 #include "attention_class_geometry.hpp"
-#include "rt_geometry_arithmetic.hpp"
+#include "rt_function_arithmetic.hpp"
 
 struct ResidentConfig
 {
@@ -256,10 +256,10 @@ public:
         if (attentionBackend == 4u && RT_ATTENTION_HEAD_DIM != 256u)
             throw std::runtime_error("grouped_rt_local requires a 256-dimensional attention head");
         std::string mlpBackend = std::getenv("RT_MLP_BACKEND") ? std::getenv("RT_MLP_BACKEND") : "standard";
-        if (mlpBackend != "standard" && mlpBackend != "rt_transmission" && mlpBackend != "rt_geometry")
+        if (mlpBackend != "standard" && mlpBackend != "rt_transmission" && mlpBackend != "rt_function")
             throw std::runtime_error("Unknown MLP backend");
         rtTransmissionMLP = mlpBackend == "rt_transmission";
-        geometricMLP = mlpBackend == "rt_geometry";
+        geometricMLP = mlpBackend == "rt_function";
         if(const char* value=std::getenv("RT_LOCAL_PARALLEL_NORMALIZE")){
             std::string mode(value);
             if(mode=="0")attentionLocalParallelNormalize=0u;
