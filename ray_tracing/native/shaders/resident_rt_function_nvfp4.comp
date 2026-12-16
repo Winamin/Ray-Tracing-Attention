@@ -10,9 +10,12 @@ layout(std430, binding=57) buffer GeometryFP4Partials { float fp4Partials[]; };
 // Each workgroup covers one column tile per coordinate in the triangle query.
 shared uint fp4WideTiles[RT_PRODUCT_COORDINATES];
 uint rtLocalQueries = 0u;
-#define RT_GEOMETRY_LOCAL_COUNTER
+#define RT_FUNCTION_LOCAL_COUNTER
+#if RT_RESIDENT_OPTIMIZED
+#define RT_FUNCTION_DISABLE_COUNTER
+#endif
 #include "rt_function_arithmetic.glsl"
-#include "resident_geometry_projection_store.glsl"
+#include "resident_rt_function_projection_store.glsl"
 
 struct Projection {
     uint columns;
@@ -89,7 +92,6 @@ void buildTable(Projection p, uint token) {
     }
     barrier();
     if (count == 0u) return;
-    rtCountArithmeticQuery();
     vec3 triple = rtMantissaTriple(m.x, m.y, m.z);
     for (uint i = 0u; i < count; ++i) {
         float v = x[i];
@@ -119,8 +121,10 @@ bool wideTile(Projection p, uint token, uint columnTile) {
 }
 
 void projectTile(Projection p, uint token, uint channel, uint columnTile) {
+#if !RT_RESIDENT_OPTIMIZED
     if (channel < p.channels && cfg.index == 7u && (columnTile & 1u) == 0u && !wordBlockHit(channel, columnTile / 2u))
         atomicOr(arithmeticStatus[0], 64u);
+#endif
     // This decision depends only on workgroup Y/Z, never on the output lane.
     // The reducer computes wide tiles directly and does not read their partials.
     if (wideTile(p, token, columnTile)) return;
@@ -296,6 +300,9 @@ void main() {
     else if (operation == 1u) projectTile(p, token, channel, gl_WorkGroupID.z);
     else finishProjection(p, token, channel);
     if (operation != 1u) {
+#if RT_RESIDENT_OPTIMIZED
+        if ((cfg.debug & 0x80000000u) == 0u && (operation < 9u || operation > 10u)) return;
+#endif
         uint count = subgroupAdd(rtLocalQueries);
         if (subgroupElect() && count != 0u && atomicAdd(arithmeticStatus[1], count) > 0xffffffffu - count)
             atomicAdd(arithmeticStatus[2], 1u);

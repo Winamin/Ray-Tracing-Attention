@@ -152,7 +152,7 @@ public:
     bool initialized = false;
     uint32_t captureRows{};
     uint32_t attentionBackend = 0u, attentionBlock = 128u;
-    bool rtTransmissionMLP = false, geometricMLP = false, attentionDiagnosticDirty = false, attentionStatsEnabled = false, attentionVMemberDistribution = false, attentionLocalSplit = false;
+    bool rtTransmissionMLP = false, geometricMLP = false, lazyWordScene = false, geometryQueryStatsEnabled = false, attentionDiagnosticDirty = false, attentionStatsEnabled = false, attentionVMemberDistribution = false, attentionLocalSplit = false;
     std::unique_ptr<RTArithmeticSpace> geometrySpace;
     Buffer *geometryStatus{}, *geometryScores{};
     VkPipeline geometryPipelines[12]{}, geometryKeyPipeline{};
@@ -260,6 +260,8 @@ public:
             throw std::runtime_error("Unknown MLP backend");
         rtTransmissionMLP = mlpBackend == "rt_transmission";
         geometricMLP = mlpBackend == "rt_function";
+        lazyWordScene = RT_RESIDENT_OPTIMIZED && (geometricMLP || attentionBackend == 6u);
+        geometryQueryStatsEnabled = std::getenv("RT_FUNCTION_QUERY_STATS") && std::string(std::getenv("RT_FUNCTION_QUERY_STATS")) == "1";
         if(const char* value=std::getenv("RT_LOCAL_PARALLEL_NORMALIZE")){
             std::string mode(value);
             if(mode=="0")attentionLocalParallelNormalize=0u;
@@ -357,8 +359,11 @@ public:
         keyGeometry = e.buffer(size_t(std::max(1u, MODEL_FULL)) * capacity * HISTORY_BYTES, usage);
         lenses = std::make_unique<ShapeMesh>(e, sparseRouting ? (depth + 1) * 32 : MODEL_FULL + 1, 12, sparseRouting ? 4 : 1, false, true);
         uint64_t beforeWord = e.allocated;
-        words = std::make_unique<VocabularyGeometry>(e, MODEL_V, wordBlocks);
-        wordSceneBytes = e.allocated - beforeWord;
+        if (!lazyWordScene)
+        {
+            words = std::make_unique<VocabularyGeometry>(e, MODEL_V, wordBlocks);
+            wordSceneBytes = e.allocated - beforeWord;
+        }
         if (rtTransmissionMLP)
             mlpSurfaces = std::make_unique<MLPTransmissionGeometry>(e, MODEL_D, MODEL_FF);
         if (sparseRouting)
@@ -416,14 +421,22 @@ public:
         detector = key;
         physical = floats(size_t(workRows) * std::max(MODEL_STATE_HEADS, uint32_t(RT_ATTENTION_HEADS)) * 2);
         wordDecoded = floats(std::max(size_t(256) * MODEL_D, size_t(std::max(256u, workRows)) * std::max(MODEL_D, std::max(MODEL_A, MODEL_W)) / 2u));
-        wordResult = e.buffer(size_t(wordQueue + MODEL_V) * 4, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+        size_t wordResultWords = lazyWordScene ? size_t(8192u) + MODEL_V : size_t(wordQueue) + MODEL_V;
+        wordResult = e.buffer(wordResultWords * 4u, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
         baseChart = floats(MODEL_D);
         feedForward = floats(size_t(workRows) * MODEL_W);
         auxiliary = floats(size_t(workRows) * MODEL_STATE_HEADS * 2);
         prompt = floats(capacity);
         control = e.buffer(size_t(11u + capacity + 65536u + attentionStatWords()) * 4u, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
         audit = floats(1);
-        featureWork = e.buffer(size_t(workRows * (16 + MODEL_FF * (sparseRouting ? 2 : 1)) + 16) * 4, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+#if RT_RESIDENT_OPTIMIZED
+        size_t featureWords = (geometricMLP && !sparseRouting)
+            ? size_t(workRows) * 16u + 16u
+            : size_t(workRows * (16 + MODEL_FF * (sparseRouting ? 2 : 1)) + 16);
+#else
+        size_t featureWords = size_t(workRows * (16 + MODEL_FF * (sparseRouting ? 2 : 1)) + 16);
+#endif
+        featureWork = e.buffer(featureWords * 4u, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
         featureRays = floats(size_t(workRows) * (sparseRouting ? 4u : 1u) * 4u);
         featureDown = floats(sparseRouting ? size_t(depth) * MODEL_FF * 1024 : (wideCooperative && MODEL_RECURRENT && MODEL_STATE_HEADS % 32u == 0u ? size_t(MODEL_RECURRENT) * MODEL_STATE_HEADS * MODEL_D : 1));
         partialDown = floats(sparseRouting ? size_t(workRows) * 96 * MODEL_D : 1);
@@ -498,12 +511,12 @@ public:
         bind(initialSet, true);
         if (geometrySpace)
             for (uint32_t operation=0;operation<(geometryKeyBatch?12u:11u);operation++)
-                geometryPipelines[operation]=e.pipeline("resident_geometry_model",layout,operation,matrixBatchRows,0xffffffffu,wordTile,128u);
+                geometryPipelines[operation]=e.pipeline("resident_rt_function_model",layout,operation,matrixBatchRows,0xffffffffu,wordTile,128u);
         if (geometryKeyBatch)
-            geometryKeyPipeline=e.pipeline("resident_geometry_key_index",layout,0u,1u,0xffffffffu,wordTile,128u);
+            geometryKeyPipeline=e.pipeline("resident_rt_function_key_index",layout,0u,1u,0xffffffffu,wordTile,128u);
         if (nvfp4Table)
             for (uint32_t stage = 0; stage < 3u; ++stage)
-                nvfp4Pipelines[stage] = e.pipeline("resident_geometry_nvfp4", layout, stage);
+                nvfp4Pipelines[stage] = e.pipeline("resident_rt_function_nvfp4", layout, stage);
         for (uint32_t i = 0; i < 35; i++)
             if (i != 2 && i != 4 && i != 5 && i != 10)
                 math[i] = e.pipeline("resident_math", layout, i, 1u, 0xffffffffu, wordTile, i == 16u ? readoutWords * 32u : 128u, featureTile, readoutUnroll, readoutWords, quantization == 4u ? (i == 16u ? p[15] : 0xffffffffu) : 0xffffffffu);
@@ -511,7 +524,7 @@ public:
             if (i < 4 || i > 7 || i == 5)
                 ray[i] = e.pipeline("resident_ray", layout, i, 32u, 0xffffffffu, wordTile, i == 0 || i == 12 || i == 13 ? 32u : 128u, featureTile);
         for (uint32_t kind = 2; kind <= 5; kind++)
-            if (!rtTransmissionMLP || kind == 2u || kind == 5u)
+            if ((!rtTransmissionMLP && !geometricMLP) || kind == 2u || kind == 5u)
                 for (uint32_t batch = 0; batch < 2; batch++)
                     matrixProjection[kind - 2][batch] = e.pipeline("resident_math", layout, 2u, batch ? matrixBatchRows : 1u, kind, wordTile, 128u, featureTile);
         if (rtTransmissionMLP)
@@ -544,8 +557,9 @@ public:
             if (wideCooperative)
             {
                 matrixPack = e.pipeline("resident_pack", layout, 0u, 1u, 0xffffffffu, wordTile, 128u, featureTile);
-                matrixAttention = e.pipeline("resident_attention", layout, 0u, 1u, 0xffffffffu, wordTile, 256u, featureTile);
-                if(prefillDecodedData){
+                if (attentionBackend == 0u)
+                    matrixAttention = e.pipeline("resident_attention", layout, 0u, 1u, 0xffffffffu, wordTile, 256u, featureTile);
+                if(attentionBackend == 0u && prefillDecodedData){
                     prefillDecodePipeline=e.pipeline("resident_attention_prefill_decode",layout,0u,1u,0xffffffffu,wordTile,256u,featureTile);
                     prefillScratchAttention=e.pipeline("resident_attention_prefill_scratch",layout,0u,64u,128u,wordTile,256u,featureTile);
                     ownedCooperative.push_back(prefillDecodePipeline);ownedCooperative.push_back(prefillScratchAttention);
@@ -557,7 +571,7 @@ public:
                 {
                     uint32_t base = 32u + l * 64u;
                     cooperativeOutputs.push_back(pipe(2u, 1u, p[base + 14u], 2u));
-                    if (!rtTransmissionMLP)
+                    if (!rtTransmissionMLP && !geometricMLP)
                     {
                         cooperativeGates.push_back(pipe(28u, 1u, p[base + 16u], 0xffffffffu, p[base + 20u]));
                         cooperativeDowns.push_back(pipe(33u, 1u, p[base + 18u]));
@@ -736,7 +750,7 @@ public:
         {
             handles[0][i] = history->tops[0];
             handles[1][i] = lenses->tops[sparseRouting ? i : 0u];
-            handles[3][i] = words->tops[0];
+            handles[3][i] = words ? words->tops[0] : history->tops[0];
         }
         handles[2][0] = scalars->tops[0];
         handles[4][0] = scalars->tops[0];
@@ -755,7 +769,8 @@ public:
                 classPayload = candidate;
         }
         const auto *keys = geometryKeyBatch && !initial && fullLayer(layer) ? &geometryKeyLayers[fullIndex(layer)] : nullptr;
-        Buffer *buffers[58]{nullptr, nullptr, propagation, nullptr, nullptr, parameters, matrices, basis, state, normalized, query, key, keyGeometry, initial ? words->vertices : history->vertices, decoded, geometry, slots, rays, hits, paths, detector, physical, wordDecoded, scalars->vertices, wordResult, lenses->vertices, baseChart, feedForward, auxiliary, prompt, control, audit, nullptr, features ? features->vertices : scalars->vertices, featureWork, featureRays, featureDown, partialDown, words->vertices, nullptr, pathPayload, pathScoreWork ? pathScoreWork : pathScoreDummy, attentionReceipts, nullptr, prefillDecodedData?prefillDecodedData:attentionClassScratch, prefillDecodedMeta?prefillDecodedMeta:classPayload, nullptr, geometryStatus, geometryScores,
+        Buffer *wordVertices = words ? words->vertices : scalars->vertices;
+        Buffer *buffers[58]{nullptr, nullptr, propagation, nullptr, nullptr, parameters, matrices, basis, state, normalized, query, key, keyGeometry, initial && words ? words->vertices : history->vertices, decoded, geometry, slots, rays, hits, paths, detector, physical, wordDecoded, scalars->vertices, wordResult, lenses->vertices, baseChart, feedForward, auxiliary, prompt, control, audit, nullptr, features ? features->vertices : scalars->vertices, featureWork, featureRays, featureDown, partialDown, wordVertices, nullptr, pathPayload, pathScoreWork ? pathScoreWork : pathScoreDummy, attentionReceipts, nullptr, prefillDecodedData?prefillDecodedData:attentionClassScratch, prefillDecodedMeta?prefillDecodedMeta:classPayload, nullptr, geometryStatus, geometryScores,
                             keys ? keys->classes : attentionClassDummy, nullptr, nullptr, keys ? keys->scene->vertices : scalars->vertices,
                             geometryKeyBatch ? geometryKeyBatch->vertices : nullptr, geometryKeyWork, nullptr, nvfp4Table, nvfp4Partials};
         VkDescriptorBufferInfo infos[58]{};
@@ -1154,9 +1169,12 @@ public:
         cfg.stage = 8;
         launch(c, math, cfg, 512, 1, 1, initialSet);
         scalars->build(c, 1, true);
-        cfg.stage = 9;
-        launch(c, math, cfg, std::min(MODEL_V, 32768u), (MODEL_V + 32767u) / 32768u, wordBlocks, initialSet);
-        words->build(c, words->count, true);
+        if (words)
+        {
+            cfg.stage = 9;
+            launch(c, math, cfg, std::min(MODEL_V, 32768u), (MODEL_V + 32767u) / 32768u, wordBlocks, initialSet);
+            words->build(c, words->count, true);
+        }
         cfg.index = cfg.position = 0;
         if (features)
         {
@@ -1212,8 +1230,11 @@ public:
         initialized = true;
         if (!sparseRouting)
         {
-            wordSceneBytes -= words->scratchBytes();
-            words->releaseScratch();
+            if (words)
+            {
+                wordSceneBytes -= words->scratchBytes();
+                words->releaseScratch();
+            }
             lenses->releaseScratch();
             scalars->releaseScratch();
             if (mlpSurfaces)
@@ -1334,7 +1355,14 @@ public:
         }
         mark(c, cfg, 6);
     }
-    size_t featureGlobal() const { return size_t(workRows) * (16u + MODEL_FF * (sparseRouting ? 2u : 1u)); }
+    size_t featureGlobal() const
+    {
+#if RT_RESIDENT_OPTIMIZED
+        if (geometricMLP && !sparseRouting)
+            return size_t(workRows) * 16u;
+#endif
+        return size_t(workRows) * (16u + MODEL_FF * (sparseRouting ? 2u : 1u));
+    }
     void executeMLP(VkCommandBuffer &c, ResidentConfig cfg)
     {
         if (geometricMLP)
@@ -1444,6 +1472,39 @@ public:
         launch(c, math, cfg, wordBlocks);
         cfg.stage = 12;
         launch(c, ray, cfg, ((wordTiles + 31) / 32) * wordBlocks);
+    }
+    void ensureWordScene()
+    {
+        if (words)
+            return;
+        if (!lazyWordScene)
+            throw std::runtime_error("Vocabulary geometry is unavailable");
+        uint64_t before = e.allocated;
+        words = std::make_unique<VocabularyGeometry>(e, MODEL_V, wordBlocks);
+        wordSceneBytes = e.allocated - before;
+        size_t fullWordResultWords = size_t(wordQueue) + MODEL_V;
+        if (wordResult->size < fullWordResultWords * sizeof(uint32_t))
+        {
+            e.release(wordResult);
+            wordResult = e.buffer(fullWordResultWords * sizeof(uint32_t),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+        }
+        for (uint32_t l = 0; l < depth; ++l)
+            bind(layerSets[l], false, l);
+        bind(initialSet, true);
+
+        auto c = e.command();
+        begin(c);
+        ResidentConfig cfg{7u, 1u, 0u, 0u, 0u, 0u, 0u, capacity, depth, 0u, 0u, 0u, 0u};
+        cfg.stage = 9u;
+        launch(c, math, cfg, std::min(MODEL_V, 32768u), (MODEL_V + 32767u) / 32768u, wordBlocks, initialSet);
+        words->build(c, words->count, true);
+        check(vkEndCommandBuffer(c), "end lazy vocabulary geometry initialization");
+        e.submit(c);
+        vkFreeCommandBuffers(e.device, e.pool, 1u, &c);
+        wordSceneBytes -= words->scratchBytes();
+        words->releaseScratch();
     }
     void word(VkCommandBuffer c, ResidentConfig cfg)
     {
@@ -2288,11 +2349,12 @@ public:
         e.upload(state, q.data(), q.size() * 4);
         e.upload(control, initial, 32);
         setup();
+        ensureWordScene();
         auto c = e.command();
         begin(c);
         vkCmdResetQueryPool(c, e.timestamps, 0, 2 + depth * 7 + 4);
         vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, e.timestamps, 0);
-        ResidentConfig cfg{0, 1, 0, 0, 0, 0, 0, capacity, depth, 2, 0, 0};
+        ResidentConfig cfg{0, 1, 0, 0, 0, 0, 0, capacity, depth, 2, 0, 0, 0xffffffffu};
         word(c, cfg);
         cfg.stage = 5;
         launch(c, ray, cfg, MODEL_D / 256u, 256);
@@ -2336,52 +2398,13 @@ public:
             if (!b->map)
                 deviceBytes += b->allocationSize;
         std::vector<char> output;
-        append(output, std::vector<uint64_t>{e.physicalAllocated, e.physicalDeviceAllocated, wordSceneBytes, words->vertices->size, uint64_t(wordTiles) * wordBlocks, wordTile, featureTile, replyTree ? replyTree->sceneBytes : 0u, liveMarker.bytes + (sharedHistory ? sharedHistory->snapshotBytes() : 0u), parameters->size + matrices->size + basis->size, featureDown->size, deviceBytes, uint64_t(std::count_if(e.memoryPools.begin(), e.memoryPools.end(), [](const auto &p)
+        append(output, std::vector<uint64_t>{e.physicalAllocated, e.physicalDeviceAllocated, wordSceneBytes, words ? words->vertices->size : 0u, uint64_t(wordTiles) * wordBlocks, wordTile, featureTile, replyTree ? replyTree->sceneBytes : 0u, liveMarker.bytes + (sharedHistory ? sharedHistory->snapshotBytes() : 0u), parameters->size + matrices->size + basis->size, featureDown->size, deviceBytes, uint64_t(std::count_if(e.memoryPools.begin(), e.memoryPools.end(), [](const auto &p)
                                                                                                                                                                                                                                                                                                                                                                                                                        { return p.memory != VK_NULL_HANDLE; })),
                                              keyGeometry->size, decoded->size, propagation->size, audit->size, partialDown->size,
                                              e.uploadStaging ? e.uploadStaging->size : 0u, readback->size, history->sceneBytes(), history->count, uint64_t(history->tops.size()),
-                                             words->scratchBytes() + lenses->scratchBytes() + scalars->scratchBytes() + (mlpSurfaces ? mlpSurfaces->scratchBytes() : 0u) + (features ? features->scratchBytes() : 0u),
+                                              (words ? words->scratchBytes() : 0u) + lenses->scratchBytes() + scalars->scratchBytes() + (mlpSurfaces ? mlpSurfaces->scratchBytes() : 0u) + (features ? features->scratchBytes() : 0u),
                                              hits->size, featureWork->size, workRows, uint64_t(detector == key), geometry->size + paths->size + baseChart->size, 0u, sharedHistory ? sharedHistory->snapshotBytes() : 0u, sharedHistory ? sharedHistory->blockBytes() : 0u, sharedHistory ? sharedHistory->directory->sceneBytes() : 0u, sharedHistory ? sharedHistory->size() : 0u, sharedHistory ? sharedHistory->evictions : 0u, mlpSurfaces ? mlpSurfaces->sceneBytes() : 0u, mlpSurfaces ? mlpSurfaces->count : 0u, attentionBackend, attentionBlock, attentionReceipts->size, attentionProducerDispatches, attentionMergeDispatches, attentionPlannedRays, attentionCoveredTerms, attentionReportedRecords, attentionClassRays, attentionClassBuilds, attentionClassBytes(), attentionClassScene ? attentionClassScene->sceneBytes() : 0u, attentionClassSlots, attentionClassPeakSceneBytes, attentionClassReleases, attentionSplitSubmissions});
         append(output, attentionClassResourceDetails());
-        reply(output);
-    }
-    void apertureUpdate()
-    {
-        float aperture;
-        std::cin.read(reinterpret_cast<char *>(&aperture), 4);
-        if (!std::cin || !(aperture > 0 && aperture <= 2) || !sparseRouting)
-            throw std::runtime_error("Sparse aperture update requires (0,2]");
-        routeAperture = aperture;
-        if (sharedHistory)
-        {
-            sharedHistory->entries = {};
-            sharedHistory->publish();
-        }
-        if (opticalPath)
-            opticalPath->invalidateHistory();
-        prefixReady = false;
-        stableReady = false;
-        resetAttentionClassPending();
-        attentionClassRestoreCopies.clear();
-        cacheEpoch++;
-        setup();
-        auto c = e.command();
-        begin(c);
-        resetPathScores(c);
-        vkCmdResetQueryPool(c, e.timestamps, 0, 2);
-        vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, e.timestamps, 0);
-        ResidentConfig cfg{30, 1, 0, 0, 0, 0, 0, capacity, depth, 0, 0, 0};
-        launch(c, math, cfg, 32768, (MODEL_V * 4u + 32767u) / 32768u, 1, initialSet);
-        words->build(c, words->count, false);
-        cfg.index = 1;
-        launch(c, math, cfg, 32768, (depth * 4u * MODEL_FF + 32767u) / 32768u, 1, initialSet);
-        features->build(c, features->count, false);
-        vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, e.timestamps, 1);
-        check(vkEndCommandBuffer(c), "end route aperture update");
-        auto time = e.measure(c, 1);
-        vkFreeCommandBuffers(e.device, e.pool, 1, &c);
-        std::vector<char> output;
-        append(output, std::vector<double>{time.gpu, time.wall});
         reply(output);
     }
     void codecCheck(uint32_t count)
@@ -2437,7 +2460,11 @@ public:
         for (uint32_t r = 0; r < count; r++)
         {
             copy(c, feedForward, size_t(middle) * 4u, size_t(count) * MODEL_D * 4u + size_t(r) * middle * 4u, size_t(r) * MODEL_W * 4u);
-            copy(c, featureWork, 4u, size_t(count) * (MODEL_D + middle) * 4u + r * 4u, size_t(r) * (16u + middle * (sparseRouting ? 2u : 1u)) * 4u);
+            size_t rowWords = 16u + middle * (sparseRouting ? 2u : 1u);
+#if RT_RESIDENT_OPTIMIZED
+            if (geometricMLP && !sparseRouting) rowWords = 16u;
+#endif
+            copy(c, featureWork, 4u, size_t(count) * (MODEL_D + middle) * 4u + r * 4u, size_t(r) * rowWords * 4u);
         }
         copy(c, control, 4u, bytes, 12u);
         hostBarrier(c);
@@ -2455,7 +2482,7 @@ public:
         reply(output);
     }
 #include "resident_attention_runtime.inl"
-#include "resident_geometry_runtime.inl"
+#include "resident_rt_function_runtime.inl"
     #include "prefill_decoded_history.inl"
     ~Resident()
     {
@@ -2502,12 +2529,12 @@ int main(int argc, char **argv)
 #endif
     try
     {
-        if (argc == 2 && std::string(argv[1]) == "--geometry-worker")
+        if (argc == 2 && std::string(argv[1]) == "--rt-function-worker")
         {
             auto root = std::filesystem::absolute(argv[0]).parent_path();
             Engine engine;
             engine.initialize(root, 32u);
-            RTGeometryWorker worker(engine);
+            RTFunctionWorker worker(engine);
             worker.serve();
             return 0;
         }
@@ -2518,6 +2545,7 @@ int main(int argc, char **argv)
         Engine engine;
         engine.initialize(root, capacity);
         bool sparse = argc > 5 && std::string(argv[5]) == "sparse";
+        if (sparse) throw std::runtime_error("Legacy sparse routing is unavailable; use rt_full");
         float aperture = argc > 6 ? std::stof(argv[6]) : .08f;
         if (!(aperture > 0 && aperture <= 2))
             throw std::runtime_error("Route aperture must be in (0,2]");
@@ -2537,7 +2565,7 @@ int main(int argc, char **argv)
         if (matrixRows != 4u && matrixRows != 8u && matrixRows != 16u)
             throw std::runtime_error("Matrix row tile requires 4, 8 or 16 tokens");
         Resident model(engine, argv[1], argv[2], argc <= 4 || std::stoul(argv[4]) != 0, sparse, aperture, wordTile, argc > 5 && std::string(argv[5]) == "rt_full", featureTile, readoutUnroll, readoutWords, prefillBatch, matrixRows);
-        uint32_t hello[5]{0x5254523a, model.depth, model.blocks, model.middle, model.quantization | (model.wideCooperative ? 256u : 0u) | (model.attentionBackend >= 2u ? 512u : 0u) | ((model.attentionBackend == 2u || model.attentionBackend == 4u || model.attentionBackend == 5u) ? 2048u : 0u) | (model.attentionBackend == 1u ? 1024u : 0u) | (!model.rtTransmissionMLP&&!model.geometricMLP ? 4096u : 0u) | (model.geometricMLP ? 524288u : 0u) | (model.attentionBackend==6u ? 1048576u : 0u) | (model.nvfp4Table ? 2097152u : 0u)};
+        uint32_t hello[5]{0x5254523a, model.depth, model.blocks, model.middle, model.quantization | (model.wideCooperative ? 256u : 0u) | (model.attentionBackend >= 2u ? 512u : 0u) | ((model.attentionBackend == 2u || model.attentionBackend == 4u || model.attentionBackend == 5u) ? 2048u : 0u) | (model.attentionBackend == 1u ? 1024u : 0u) | (!model.rtTransmissionMLP&&!model.geometricMLP ? 4096u : 0u) | (model.geometricMLP ? 524288u : 0u) | (model.attentionBackend==6u ? 1048576u : 0u) | (model.nvfp4Table ? 2097152u : 0u) | (RT_RESIDENT_OPTIMIZED ? 4194304u : 0u) | (model.geometryQueryStatsEnabled ? 8388608u : 0u)};
         hello[4] |= (model.detectorOrdered ? 131072u : 0u);
         std::cout.write(reinterpret_cast<char *>(hello), 20);
         std::cout.flush();
@@ -2570,8 +2598,6 @@ int main(int argc, char **argv)
                 model.codecCheck(count);
             else if (op == 6)
                 model.mlpCheck(count, debug);
-            else if (op == 7)
-                model.apertureUpdate();
             else if (op == 8)
                 model.resources();
             else if (op == 9)

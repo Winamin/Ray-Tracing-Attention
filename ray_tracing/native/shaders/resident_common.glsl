@@ -1,5 +1,8 @@
 #include "resident_dimensions.glsl"
 #include "../src/rt_function_layout.hpp"
+#ifndef RT_RESIDENT_OPTIMIZED
+#define RT_RESIDENT_OPTIMIZED 0
+#endif
 #extension GL_EXT_ray_query : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x=128,local_size_x_id=4) in;
@@ -57,7 +60,11 @@ const uint ROUTE_BANKS=4u,FEATURE_WIDTH=RT_MIDDLE_SIZE,FEATURE_ROW=16u+FEATURE_W
 shared float reduction[4];
 float angularSign(uint bank,uint axis,uint coordinate){return (bitCount(coordinate&(1u<<(bank*2u+axis)))&1)==0?1.0:-1.0;}
 uint featureBanks(){return cfg.padding0==1u?ROUTE_BANKS:1u;}
+#if RT_RESIDENT_OPTIMIZED
+uint featureRow(){return cfg.padding0==2u?16u:16u+FEATURE_WIDTH*(cfg.padding0==1u?2u:1u);}
+#else
 uint featureRow(){return 16u+FEATURE_WIDTH*(cfg.padding0==1u?2u:1u);}
+#endif
 uint featureQueueOffset(){return 16u+(cfg.padding0==1u?FEATURE_WIDTH:0u);}
 uint featureBase(uint row){return row*featureRow();}
 uint featureGlobal(){return uint(featureWork.length())-16u;}

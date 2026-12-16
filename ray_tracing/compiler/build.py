@@ -1,6 +1,7 @@
 """Build one shared shader implementation for a versioned model specification."""
 from pathlib import Path
 import argparse
+import json
 import hashlib
 import os
 import shutil
@@ -13,10 +14,19 @@ NATIVE=Path(__file__).resolve().parents[1]/'native'
 
 def build(spec, output=None):
     spec.validate()
+    mantissa_backend=os.environ.get("RT_MANTISSA_BACKEND", "shader")
+    resident_optimized=os.environ.get("RT_RESIDENT_OPTIMIZED", "1")
+    if resident_optimized not in ("0", "1"):
+        raise ValueError("RT_RESIDENT_OPTIMIZED must be 0 or 1")
+    if mantissa_backend not in ("rt", "shader"):
+        raise ValueError("RT_MANTISSA_BACKEND must be rt or shader")
     model_config=''.join(f'#define {name} {value}\n' for name,value in spec.defines().items())
+    model_config += f'#define RT_RESIDENT_OPTIMIZED {resident_optimized}\n'
     files=sorted(p for p in NATIVE.rglob('*') if p.is_file())
     digest=hashlib.sha256(spec.fingerprint.encode())
     digest.update(model_config.encode())
+    digest.update(mantissa_backend.encode())
+    digest.update(resident_optimized.encode())
     for p in files: digest.update(p.relative_to(NATIVE).as_posix().encode());digest.update(p.read_bytes())
     local_compiler=LOCAL/'tools/glslang/bin/glslangValidator.exe'
     if not local_compiler.exists():local_compiler=LOCAL/'tools/glslang/mingw64/bin/glslangValidator.exe'
@@ -27,6 +37,8 @@ def build(spec, output=None):
         if not shutil.which(tool): raise RuntimeError(f'Build tool {tool} is required; install the Vulkan SDK and a C++17 compiler')
     version=subprocess.run([shader_compiler,'--version'],capture_output=True,text=True)
     if version.returncode:raise RuntimeError(version.stderr or version.stdout)
+    validator_version=subprocess.run([validator,'--version'],capture_output=True,text=True)
+    if validator_version.returncode:raise RuntimeError(validator_version.stderr or validator_version.stdout)
     match=re.search(r'Glslang Version: \d+:(\d+)\.(\d+)',version.stdout)
     vector_decode=bool(match and tuple(map(int,match.groups()))>=(16,6))
     digest.update(str(vector_decode).encode())
@@ -45,9 +57,9 @@ def build(spec, output=None):
     cpp+='constexpr uint32_t MODEL_FULL_INDEX[]={'+','.join(map(str,mapping))+'};\n'
     (target/'rt_layer_map.hpp').write_text(cpp,encoding='utf8')
     commands=[]
-    shader_names=('resident_math','resident_mlp','resident_batch2','resident_pack','resident_attention','resident_attention_receipt','resident_attention_dense','resident_attention_local','resident_attention_classes','resident_auxiliary','resident_state','resident_ray','reply_cache','optical_path_key','history_cache','resident_geometry_arithmetic','resident_geometry_model','resident_geometry_nvfp4')
+    shader_names=('resident_math','resident_mlp','resident_batch2','resident_pack','resident_attention','resident_attention_receipt','resident_attention_dense','resident_attention_local','resident_attention_classes','resident_auxiliary','resident_state','resident_ray','reply_cache','optical_path_key','history_cache','resident_rt_function_arithmetic','resident_rt_function_model','resident_rt_function_nvfp4')
     if spec.full_layers:
-        shader_names+=('resident_geometry_key_index',)
+        shader_names+=('resident_rt_function_key_index',)
     prefill_scratch_names=('resident_attention_prefill_decode','resident_attention_prefill_scratch') if spec.full_layers and spec.attention_head_dim>=64 else ()
     shader_names+=prefill_scratch_names
     local_split_names=()
@@ -64,7 +76,7 @@ def build(spec, output=None):
         shader_names+=local_split_names
     for name in shader_names:
         environment='vulkan1.3' if name in ('resident_batch2','resident_attention','resident_auxiliary') or name in prefill_scratch_names else 'vulkan1.2'
-        defines=[]
+        defines=["-DRT_MANTISSA_SHADER="+str(int(mantissa_backend == "shader"))]
         source='resident_attention_direct.comp' if name=='resident_attention_local' else name+'.comp'
         optimization=['-Os'] if name in local_split_names or name=='resident_attention_prefill_decode' else []
         commands += [[shader_compiler,'-V',*optimization,'--target-env',environment,'-DRT_VECTOR_DECODE='+str(int(vector_decode)),'-I'+str(target),'-I'+str(NATIVE/'shaders'),*defines,str(NATIVE/'shaders'/source),'-o',str(target/(name+'.spv'))],
@@ -77,9 +89,64 @@ def build(spec, output=None):
     flags=['-static-libgcc','-static-libstdc++','-Wl,-Bstatic,--whole-archive','-lwinpthread','-Wl,--no-whole-archive,-Bdynamic','-lvulkan-1'] if os.name=='nt' else ['-lvulkan','-pthread']
     commands += [[os.environ.get('CXX','g++'),'-std=c++17','-O3','-ffp-contract=off','-I'+str(target),'-I'+str(NATIVE/'include'),str(NATIVE/'src/optical_resident.cpp'),*flags,'-o',str(executable)]]
     options={'creationflags':subprocess.CREATE_NO_WINDOW} if os.name=='nt' else {}
+    shader_cache=LOCAL/'build'/'shader-cache'
+    include_pattern=re.compile(r'^\s*#\s*include\s+["<]([^">]+)[">]')
+    pending_cache={}
+    def include_closure(source):
+        pending=[Path(source).resolve()]
+        found=set()
+        while pending:
+            current=pending.pop()
+            if current in found or not current.is_file():
+                continue
+            found.add(current)
+            try: lines=current.read_text(encoding='utf8').splitlines()
+            except UnicodeDecodeError: continue
+            for line in lines:
+                match=include_pattern.match(line)
+                if not match: continue
+                reference=match.group(1)
+                candidates=(current.parent/reference,NATIVE/'shaders'/reference,target/reference,NATIVE/'src'/reference)
+                resolved=next((candidate.resolve() for candidate in candidates if candidate.is_file()),None)
+                if resolved is not None: pending.append(resolved)
+        return sorted(found,key=lambda value:value.as_posix())
+    cache_hits=0
     for command in commands:
+        if command[0]==shader_compiler:
+            output_index=command.index('-o')+1
+            output_path=Path(command[output_index])
+            source_path=Path(command[output_index-2])
+            normalized=[]
+            for argument in command:
+                if argument=='-I'+str(target): normalized.append('-I<generated>')
+                elif argument==str(output_path): normalized.append('<output>')
+                else: normalized.append(argument)
+            cache_digest=hashlib.sha256()
+            cache_digest.update(json.dumps(normalized,separators=(',',':')).encode())
+            cache_digest.update(version.stdout.encode());cache_digest.update(validator_version.stdout.encode())
+            for dependency in include_closure(source_path):
+                try: identity=dependency.relative_to(NATIVE).as_posix()
+                except ValueError: identity='<generated>/'+dependency.name
+                cache_digest.update(identity.encode());cache_digest.update(dependency.read_bytes())
+            cache_path=shader_cache/(cache_digest.hexdigest()+'.spv')
+            if cache_path.is_file():
+                output_path.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(cache_path,output_path)
+                cache_hits+=1
+            else:
+                r=subprocess.run(command,capture_output=True,text=True,encoding='utf8',errors='replace',**options)
+                if r.returncode:raise RuntimeError(r.stdout+r.stderr)
+                pending_cache[str(output_path)]=cache_path
+            continue
         r=subprocess.run(command,capture_output=True,text=True,encoding='utf8',errors='replace',**options)
         if r.returncode: raise RuntimeError(r.stdout+r.stderr)
+        cache_path=pending_cache.pop(command[-1],None) if command[0]==validator else None
+        if cache_path:
+            shader_cache.mkdir(parents=True,exist_ok=True)
+            temporary=cache_path.with_suffix('.partial')
+            shutil.copyfile(command[-1],temporary)
+            temporary.replace(cache_path)
+    (target/'shader-cache-hits').write_text(str(cache_hits),encoding='ascii')
     marker.write_text(build_key,encoding='utf8')
     return executable
 

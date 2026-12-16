@@ -1,7 +1,7 @@
 static constexpr uint32_t geometryTraceHistoryOp = 11u;
 static constexpr uint32_t geometryKeyMergeInterval = 16u;
 
-// These indices are shared with resident_geometry_nvfp4.comp and the asset descriptors.
+// These indices are shared with resident_rt_function_nvfp4.comp and the asset descriptors.
 enum NVFP4Matrix : uint32_t { nvQuery, nvKey, nvOutput, nvGate, nvDown, nvUp, nvAttentionGate, nvHead, nvValue };
 static constexpr uint32_t nvfp4Magnitudes = 8u;
 static constexpr uint32_t nvfp4AttentionInputMask = (1u << nvQuery) | (1u << nvKey) | (1u << nvAttentionGate) | (1u << nvValue);
@@ -83,6 +83,7 @@ bool hasNVFP4(uint32_t layer, uint32_t matrix) const { return (nvfp4Matrices[lay
 void nvfp4Dispatch(VkCommandBuffer c, ResidentConfig cfg, uint32_t stage, uint32_t x, uint32_t y, uint32_t z, VkDescriptorSet target)
 {
     cfg.stage = stage;
+    if (geometryQueryStatsEnabled) cfg.debug |= 0x80000000u;
     bindCompute(c, nvfp4Pipelines[stage], target);
     vkCmdPushConstants(c, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cfg), &cfg);
     vkCmdDispatch(c, x, y, z);
@@ -217,10 +218,11 @@ void geometryDispatch(VkCommandBuffer c, ResidentConfig cfg, uint32_t operation,
                       uint32_t x, uint32_t y=1u, uint32_t z=1u, VkDescriptorSet target=VK_NULL_HANDLE)
 {
     cfg.stage=operation;
+    if (geometryQueryStatsEnabled) cfg.debug |= 0x80000000u;
     cfg.padding0=2u;
     cfg.padding1=geometryScoreStride;
-    if(operation==5u){y=(x+RT_GEOMETRY_DISPATCH_STRIDE-1u)/RT_GEOMETRY_DISPATCH_STRIDE;x=std::min(x,RT_GEOMETRY_DISPATCH_STRIDE);}
-    else if(operation<=2u||operation==4u){z=(x+RT_GEOMETRY_DISPATCH_STRIDE-1u)/RT_GEOMETRY_DISPATCH_STRIDE;x=std::min(x,RT_GEOMETRY_DISPATCH_STRIDE);}
+    if(operation==5u){y=(x+RT_FUNCTION_DISPATCH_STRIDE-1u)/RT_FUNCTION_DISPATCH_STRIDE;x=std::min(x,RT_FUNCTION_DISPATCH_STRIDE);}
+    else if(operation<=2u||operation==4u){z=(x+RT_FUNCTION_DISPATCH_STRIDE-1u)/RT_FUNCTION_DISPATCH_STRIDE;x=std::min(x,RT_FUNCTION_DISPATCH_STRIDE);}
     bindCompute(c,geometryPipelines[operation],target?target:layerSets[cfg.layer]);
     vkCmdPushConstants(c,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(cfg),&cfg);
     uint32_t bucket=operation>=5u&&operation<=7u?1u:operation==4u||operation<=1u?2u:0u;
@@ -293,9 +295,11 @@ void prepareGeometryAttention(uint32_t rows,uint32_t position,uint32_t origin)
 
 void executeGeometryMLP(VkCommandBuffer c,ResidentConfig cfg)
 {
-    // The trailing coverage counters span all generated layers and are reset by
-    // generate(). Only the active token rows need their per-layer counts cleared.
-    VkDeviceSize featureRowBytes = uint64_t(16u + MODEL_FF * (sparseRouting ? 2u : 1u)) * sizeof(uint32_t);
+    // Geometry MLP consumes only the row counter. The queue and bitmap belong
+    // to the legacy routed path and are not read by this backend.
+    VkDeviceSize featureRowBytes = sparseRouting
+        ? uint64_t(16u + MODEL_FF * 2u) * sizeof(uint32_t)
+        : 16u * sizeof(uint32_t);
     vkCmdFillBuffer(c,featureWork->handle,0u,featureRowBytes * cfg.rows,0u);
     sync(c);
     if(cfg.debug==4u)
@@ -340,7 +344,7 @@ void executeGeometryAttention(VkCommandBuffer c,ResidentConfig cfg,VkDeviceSize 
                         VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
         constexpr uint32_t historyPositionsPerGroup=128u*RT_HISTORY_MICRO_SEGMENT;
         geometryDispatch(c,part,geometryTraceHistoryOp,(geometryScoreStride+historyPositionsPerGroup-1u)/historyPositionsPerGroup,rows);
-        geometryDispatch(c,part,2u,(geometryScoreStride+RT_GEOMETRY_SCORE_SEGMENT-1u)/RT_GEOMETRY_SCORE_SEGMENT,RT_ATTENTION_HEADS*rows);
+        geometryDispatch(c,part,2u,(geometryScoreStride+RT_FUNCTION_SCORE_SEGMENT-1u)/RT_FUNCTION_SCORE_SEGMENT,RT_ATTENTION_HEADS*rows);
         geometryDispatch(c,part,3u,RT_ATTENTION_HEADS,rows);
         if(weightsOffset!=VK_WHOLE_SIZE)
         {
@@ -355,8 +359,11 @@ void executeGeometryAttention(VkCommandBuffer c,ResidentConfig cfg,VkDeviceSize 
 
 void executeGeometryWord(VkCommandBuffer c,ResidentConfig cfg)
 {
+    bool coverageDiagnostic = cfg.checkpoint == 0xffffffffu;
+    cfg.checkpoint = 0u;
     wordMark(c,cfg,0u);
-    wordTrace(c,cfg);
+    if (coverageDiagnostic)
+        wordTrace(c,cfg);
     wordMark(c,cfg,1u);
     if (nvfp4Head)
         projectNVFP4(c, cfg, {nvHead}, 1u);

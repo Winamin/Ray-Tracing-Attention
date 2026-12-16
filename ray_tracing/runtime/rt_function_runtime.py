@@ -1,4 +1,3 @@
-"""Independent RT geometry arithmetic worker; no language-model assets required."""
 from pathlib import Path
 import os
 import struct
@@ -8,7 +7,7 @@ import tempfile
 import numpy as np
 
 
-class GeometryRuntime:
+class RTFunctionRuntime:
     """Debug scalar arithmetic, MLP and single-head attention through RT queries.
 
     Dot products use a triangle's hit distance and barycentric coordinates
@@ -33,7 +32,7 @@ class GeometryRuntime:
         self.stderr = tempfile.TemporaryFile()
         options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
         self.process = subprocess.Popen(
-            [str(worker), '--geometry-worker'], cwd=worker.parent,
+            [str(worker), '--rt-function-worker'], cwd=worker.parent,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr, **options)
         try:
             magic, version, segments, operators = struct.unpack('<4I', self._read(16))
@@ -50,6 +49,9 @@ class GeometryRuntime:
                 'pair_planes': 0, 'pair_templates': 0, 'pair_instances': 0,
                 'model_loaded': False,
             }
+            self.metadata["mantissa_backend"] = os.environ.get("RT_MANTISSA_BACKEND", "shader")
+            if self.metadata["mantissa_backend"] == "shader":
+                self.metadata.update(dot_product="shader_mantissa_radix4", product_triangles=0)
         except BaseException:
             self.close()
             raise
@@ -75,7 +77,7 @@ class GeometryRuntime:
 
     @staticmethod
     def _matrix(value):
-        result = GeometryRuntime._array(value)
+        result = RTFunctionRuntime._array(value)
         if result.ndim == 1:
             result = result.reshape(1, -1)
         if result.ndim != 2:

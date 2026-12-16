@@ -163,7 +163,7 @@ public:
     }
 };
 
-class RTGeometryProgram
+class RTFunctionProgram
 {
 public:
     struct Config
@@ -186,7 +186,7 @@ public:
     VkPipeline pipeline{};
     VkQueryPool timestamps{};
 
-    RTGeometryProgram(Engine &engine) : e(engine), space(engine)
+    RTFunctionProgram(Engine &engine) : e(engine), space(engine)
     {
         VkDescriptorSetLayoutBinding bindings[3]{
             {0u, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -215,7 +215,7 @@ public:
         allocate.pSetLayouts = &setLayout;
         check(vkAllocateDescriptorSets(e.device, &allocate, &set), "arithmetic descriptor set");
         status = e.buffer(4u * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        pipeline = e.pipeline("resident_geometry_arithmetic", layout);
+        pipeline = e.pipeline("resident_rt_function_arithmetic", layout);
         VkQueryPoolCreateInfo queries{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         queries.queryType = VK_QUERY_TYPE_TIMESTAMP;
         queries.queryCount = 2u;
@@ -290,7 +290,7 @@ public:
         return {std::move(output), uint64_t(counters[1]) | (uint64_t(counters[2]) << 32u), double(times[1] - times[0]) * e.period / 1e6, ms(started)};
     }
 
-    ~RTGeometryProgram()
+    ~RTFunctionProgram()
     {
         vkDeviceWaitIdle(e.device);
         vkDestroyQueryPool(e.device, timestamps, nullptr);
@@ -303,12 +303,12 @@ public:
     }
 };
 
-class RTGeometryWorker
+class RTFunctionWorker
 {
 public:
     Engine &e;
-    std::unique_ptr<RTGeometryProgram> program;
-    RTGeometryWorker(Engine &engine) : e(engine) {}
+    std::unique_ptr<RTFunctionProgram> program;
+    RTFunctionWorker(Engine &engine) : e(engine) {}
 
     static uint32_t size(uint64_t value)
     {
@@ -325,7 +325,7 @@ public:
         if (std::any_of(shape.begin(), shape.end(), [](uint32_t dimension) { return dimension == 0u; }))
             throw std::runtime_error("Arithmetic dimensions must be positive");
         uint32_t inputCount, workspaceCount, resultFirst, resultCount;
-        std::vector<RTGeometryProgram::Config> commands;
+        std::vector<RTFunctionProgram::Config> commands;
         std::vector<float> inputValues;
         if (operation == 16u)
         {
@@ -382,7 +382,7 @@ public:
         if (!std::all_of(inputValues.begin(), inputValues.end(), [](float value) { return std::isfinite(value); }))
             throw std::runtime_error("Geometry arithmetic input must be finite");
         auto setup = Clock::now();
-        if (!program) program = std::make_unique<RTGeometryProgram>(e);
+        if (!program) program = std::make_unique<RTFunctionProgram>(e);
         double setupMs = ms(setup);
         auto result = program->run(inputValues, workspaceCount, commands, resultFirst, resultCount);
         std::vector<char> response;

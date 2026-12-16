@@ -1,10 +1,18 @@
-#ifndef RT_GEOMETRY_TRIANGLE_GLSL
-#define RT_GEOMETRY_TRIANGLE_GLSL
+#ifndef RT_FUNCTION_TRIANGLE_GLSL
+#define RT_FUNCTION_TRIANGLE_GLSL
 #include "../src/rt_function_layout.hpp"
+
+#ifndef RT_MANTISSA_SHADER
+#define RT_MANTISSA_SHADER 0
+#endif
 
 // Field 4 is the right triangle (0,0,0), (L,0,0), (0,L,0).
 // One perpendicular ray returns three independent products for positive mantissas.
 vec3 rtMantissaTriple(float first, float second, float third) {
+#if RT_MANTISSA_SHADER
+    return 3.0 * vec3(first, second, third);
+#else
+    rtCountArithmeticQuery();
     rayQueryEXT ray;
     rayQueryInitializeEXT(ray, arithmeticAS, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
                           1u << RT_PRODUCT_FIELD, vec3(second, third, -first), 0.0, vec3(0.0, 0.0, RT_PRODUCT_LEG), 1.0);
@@ -20,6 +28,7 @@ vec3 rtMantissaTriple(float first, float second, float third) {
     }
     return RT_PRODUCT_SCALE * vec3(rayQueryGetIntersectionTEXT(ray, true),
                                   rayQueryGetIntersectionBarycentricsEXT(ray, true));
+#endif
 }
 
 #endif

@@ -1,7 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "resident_common.glsl"
-#include "resident_geometry_key_data.glsl"
+#include "resident_rt_function_key_data.glsl"
 
 layout(std430,binding=47) buffer GeometryStatus { uint arithmeticStatus[]; };
 layout(binding=50) uniform accelerationStructureEXT keyDirectoryAS;

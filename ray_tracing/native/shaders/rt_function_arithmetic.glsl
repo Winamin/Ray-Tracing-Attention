@@ -62,7 +62,10 @@ float rtScale(float value, int shift) {
 }
 
 void rtCountArithmeticQuery() {
-#ifdef RT_GEOMETRY_LOCAL_COUNTER
+#ifdef RT_FUNCTION_LOCAL_COUNTER
+#ifdef RT_FUNCTION_DISABLE_COUNTER
+    if ((cfg.debug & 0x80000000u) == 0u && (operation < 9u || operation > 10u)) return;
+#endif
     rtLocalQueries++;
 #else
     uint old = atomicAdd(arithmeticStatus[1], 1u);
@@ -236,7 +239,6 @@ float rtDotPair(float first,float second,RTPreparedPair weights) {
     if (digits.x == 0u && digits.y == 0u) return 0.0;
     float m0 = digits.x != 0u ? 0.5 * a.significand : 0.5;
     float m1 = digits.y != 0u ? 0.5 * b.significand : 0.5;
-    rtCountArithmeticQuery();
     vec3 triple = rtMantissaTriple(m0, m1, 0.5);
     vec2 products = vec2(rtDigitProduct(m0, triple.x, digits.x),
                          rtDigitProduct(m1, triple.y, digits.y));

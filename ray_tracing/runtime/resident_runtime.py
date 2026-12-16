@@ -17,6 +17,9 @@ class ResidentRuntime:
         from ..compiler.spec import asset_spec
         from ..compiler.build import build
         spec=asset_spec(asset.parent)
+        mantissa_backend=os.environ.get("RT_MANTISSA_BACKEND", "shader")
+        if mantissa_backend not in ("rt", "shader"):
+            raise ValueError("RT_MANTISSA_BACKEND must be rt or shader")
         self.model_spec=spec
         if attention_backend not in ('standard','standard_fp32','grouped_rt','grouped_rt_dense','grouped_rt_local','grouped_rt_tc','rt_function'):
             raise ValueError('Unknown attention backend')
@@ -53,7 +56,10 @@ class ResidentRuntime:
             raise
         quantization = config.get('quantization') or config.get('precision', 'bf16 optical')
         self.metadata={'depth':depth,'blocks':blocks,'middle':middle,'hidden_size':self.hidden_size,'quantization':quantization,'context_window':capacity,'growable_tree':self.growable,'state_cache':bool(cache),'routing':routing,'route_aperture':2.0 if routing=='rt_full' else aperture,'word_tile':word_tile,'feature_tile':feature_tile,'readout_unroll':readout_unroll,'readout_words':readout_words}
-        self.metadata.update(native_token_stream=magic==0x5254523a,rt_query_telemetry=magic==0x5254523a,worker=str(worker))
+        optimized=bool(mode&4194304)
+        query_counters=not optimized or bool(mode&8388608)
+        self.metadata.update(native_token_stream=magic==0x5254523a,rt_query_telemetry=magic==0x5254523a,
+                             rt_query_counters_enabled=query_counters,resident_optimized=optimized,worker=str(worker))
         self.metadata['prefill_batch']=prefill_batch
         self.metadata['matrix_rows']=matrix_rows
         self.metadata.update(attention_backend=attention_backend,attention_block=attention_block,
@@ -100,6 +106,7 @@ class ResidentRuntime:
                 mlp_material_receipts='shared input tables for tiled NVFP4 weights and radix-4 for other coefficients'
                 if mode&2097152 else 'radix-4 coefficient products')
         if attention_backend=='rt_function' or mlp_backend=='rt_function':
+            self.metadata["geometry_mantissa_backend"]=mantissa_backend
             self.metadata.update(geometry_arithmetic='triangle_intersection_distance',
                 geometry_exponential='4096_segment_piecewise_linear',vocabulary_compute='rt_function',
                 geometry_dot_method='nvfp4_triangle_table' if mode&2097152 else 'triangle_mantissa_radix4',
@@ -107,6 +114,9 @@ class ResidentRuntime:
                 geometry_pair_planes=0,geometry_pair_templates=0,geometry_pair_instances=0,
                 geometry_timing_scope='dispatch including shader encoding and RT queries',
                 geometry_source_operations='source RMSNorm, RoPE, history packing and recurrence')
+            if mantissa_backend == "shader":
+                self.metadata.update(geometry_dot_method="nvfp4_shader_table" if mode&2097152 else "shader_mantissa_radix4",
+                                     geometry_product_triangles=0)
         self.metadata['source_model']=config.get('source_model')
         self.metadata['coordinate_partition']=config['coordinate_partition']
         self.position=0;self._attention_diagnostic_dirty=False
@@ -419,8 +429,10 @@ class ResidentRuntime:
         if self.metadata['attention_backend']!='rt_function' and self.metadata['mlp_backend']!='rt_function':
             raise ValueError('Geometry statistics require rt_function')
         data=np.frombuffer(self.request(19,0),'<u8')
-        return dict(zip(('arithmetic_queries','history_micro_rays','space_bytes','score_workspace_bytes',
+        result=dict(zip(('arithmetic_queries','history_micro_rays','space_bytes','score_workspace_bytes',
                          'exponential_segments','space_builds','score_stride','score_rows','error'),map(int,data)))
+        result['query_counters_enabled']=self.metadata['rt_query_counters_enabled']
+        return result
 
     def resources(self):
         names = (
@@ -444,11 +456,6 @@ class ResidentRuntime:
             'attention_class_scratch_bytes', 'attention_class_count_readback_bytes', 'attention_class_representatives',
         )
         return dict(zip(names, map(int, np.frombuffer(self.request(8, 0), '<u8'))))
-
-    def set_aperture(self,aperture):
-        if self.metadata['routing']!='sparse' or not 0<aperture<=2:raise ValueError('Expected sparse routing and aperture in (0,2]')
-        payload=self.request(7,0,False,struct.pack('<f',aperture));self.metadata['route_aperture']=aperture
-        return dict(zip(('gpu_ms','submit_wait_ms'),map(float,np.frombuffer(payload,'<f8'))))
 
     def close(self):
         if self.process.poll() is None:

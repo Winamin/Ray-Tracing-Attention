@@ -7,8 +7,8 @@ constexpr uint32_t MODEL_V = RT_VOCABULARY_SIZE, MODEL_Q = RT_QUERY_WIDTH, MODEL
 constexpr uint32_t MODEL_FULL = RT_FULL_COUNT, MODEL_RECURRENT = RT_RECURRENT_COUNT;
 // A mixed-format layer may time the four Q/K/gate/V projections separately,
 // plus output and three MLP projections, for each of 64 decode steps.
-constexpr uint32_t RT_GEOMETRY_QUERY_PAIRS = (3u * MODEL_FULL + 8u * MODEL_LAYERS + 8u) * 64u + 1u;
-constexpr uint32_t RT_QUERY_PAIRS = RT_GEOMETRY_QUERY_PAIRS > 4095u ? RT_GEOMETRY_QUERY_PAIRS : 4095u;
+constexpr uint32_t RT_FUNCTION_QUERY_PAIRS = (3u * MODEL_FULL + 8u * MODEL_LAYERS + 8u) * 64u + 1u;
+constexpr uint32_t RT_QUERY_PAIRS = RT_FUNCTION_QUERY_PAIRS > 4095u ? RT_FUNCTION_QUERY_PAIRS : 4095u;
 constexpr uint32_t RT_RECOVERY_QUERY = RT_QUERY_PAIRS * 2u, RT_TIMESTAMP_COUNT = RT_RECOVERY_QUERY + 2u;
 constexpr uint32_t HISTORY_BYTES = ((MODEL_GQA + 255u) / 256u * (144u + 210u) + 7u) / 8u * 8u, HISTORY_SLOT_BITS = 20u, HISTORY_SLOT_MASK = (1u << HISTORY_SLOT_BITS) - 1u;
 constexpr uint32_t fullIndex(uint32_t layer) { return MODEL_FULL_INDEX[layer]; }

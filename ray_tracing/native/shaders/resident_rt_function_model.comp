@@ -1,7 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "resident_common.glsl"
-#include "resident_geometry_key_data.glsl"
+#include "resident_rt_function_key_data.glsl"
 layout(std430,set=0,binding=42) buffer GeometryHistoryScratch { uint geometryHistoryScratch[]; };
 layout(set=0,binding=46) uniform accelerationStructureEXT arithmeticAS;
 layout(std430,set=0,binding=47) buffer GeometryStatus { uint arithmeticStatus[]; };
@@ -9,19 +9,27 @@ layout(std430,set=0,binding=48) buffer GeometryScores { float geometryScores[]; 
 layout(constant_id=1) const uint tokenRows=8u;
 uint rtLocalQueries=0u;
 uint localHistoryQueries=0u;
-#define RT_GEOMETRY_LOCAL_COUNTER
+#define RT_FUNCTION_LOCAL_COUNTER
+#if RT_RESIDENT_OPTIMIZED
+#define RT_FUNCTION_DISABLE_COUNTER
+#endif
 #include "rt_function_arithmetic.glsl"
-#include "resident_geometry_coefficients.glsl"
-#include "resident_geometry_projection_store.glsl"
+#include "resident_rt_function_coefficients.glsl"
+#include "resident_rt_function_projection_store.glsl"
 
-#define RT_GEOMETRY_WORK_FLOATS 1024u
+#define RT_FUNCTION_WORK_FLOATS 1024u
 
-shared float geometryWork[RT_GEOMETRY_WORK_FLOATS];
+shared float geometryWork[RT_FUNCTION_WORK_FLOATS];
 shared uint geometryIds[128], geometryQueries[128], historyQueries[128];
-shared uint scoreSlots[RT_GEOMETRY_SCORE_SEGMENT], scoreRepresentatives;
+shared uint scoreSlots[RT_FUNCTION_SCORE_SEGMENT], scoreRepresentatives;
 shared RTPreparedMultiplier geometryBeam;
 
 void geometryPublishCounters() {
+#if RT_RESIDENT_OPTIMIZED
+    // Normal resident geometry no longer reports per-query telemetry. The
+    // explicit geometry benchmark operations remain measurable.
+    if ((cfg.debug & 0x80000000u) == 0u && (operation < 9u || operation > 10u)) return;
+#endif
     uint lane=gl_LocalInvocationID.x;
     geometryQueries[lane]=rtLocalQueries;
     historyQueries[lane]=localHistoryQueries;
@@ -62,7 +70,7 @@ float geometryMaximum(float value) {
 }
 
 void geometryProjection() {
-    uint lane=gl_LocalInvocationID.x,channel=gl_WorkGroupID.x+gl_WorkGroupID.z*RT_GEOMETRY_DISPATCH_STRIDE,firstRow=gl_WorkGroupID.y*tokenRows;
+    uint lane=gl_LocalInvocationID.x,channel=gl_WorkGroupID.x+gl_WorkGroupID.z*RT_FUNCTION_DISPATCH_STRIDE,firstRow=gl_WorkGroupID.y*tokenRows;
     uint base=blockBase(),matrixIndex=operation==0u?3u:operation==1u?4u:cfg.index;
     bool full=parameters[base+26u]==1u;
     uint queryWidth=full?Q:RT_STATE_KEY_WIDTH,keyWidth=full?RT_GQA_WIDTH:RT_STATE_KEY_WIDTH;
@@ -130,6 +138,17 @@ void geometryTraceHistory() {
     if(first>time)return;
     uint count=min(length,time-first+1u),seen=0u;
     uint layerBase=parameters[blockBase()+41u]*cfg.capacity;
+#if RT_RESIDENT_OPTIMIZED
+    for(uint local=0u;local<count;local++) {
+        uint age=first+local,slot=layerBase+age%cfg.capacity;
+        if(slots[slot].x!=age)continue;
+        uint id=geometryKeyClasses[geometrySlotClass(slot)];
+        if(id>=cfg.capacity)continue;
+        geometryHistoryScratch[base+begin+local]=slot;
+        atomicMin(geometryHistoryScratch[geometryClassFirst(base,id)],begin+local);
+        seen|=1u<<local;
+    }
+#else
     rayQueryEXT historyRay;
     localHistoryQueries++;
     rayQueryInitializeEXT(historyRay,historyAS[0],gl_RayFlagsNoOpaqueEXT|gl_RayFlagsCullBackFacingTrianglesEXT,1u,
@@ -146,16 +165,17 @@ void geometryTraceHistory() {
         atomicMin(geometryHistoryScratch[geometryClassFirst(base,id)],begin+local);
         seen|=1u<<local;
     }
+#endif
     if(seen!=(1u<<count)-1u)atomicOr(arithmeticStatus[0],32u);
 }
 
 void geometryScore() {
     uint lane=gl_LocalInvocationID.x,head=gl_WorkGroupID.y%RT_ATTENTION_HEADS;
     uint localRow=gl_WorkGroupID.y/RT_ATTENTION_HEADS,row=localRow+cfg.index;
-    uint begin=(gl_WorkGroupID.x+gl_WorkGroupID.z*RT_GEOMETRY_DISPATCH_STRIDE)*RT_GEOMETRY_SCORE_SEGMENT;
+    uint begin=(gl_WorkGroupID.x+gl_WorkGroupID.z*RT_FUNCTION_DISPATCH_STRIDE)*RT_FUNCTION_SCORE_SEGMENT;
     uint first=geometryHistoryFirst(row)+begin,time=absolute(row);
     if(first>time)return;
-    uint count=min(RT_GEOMETRY_SCORE_SEGMENT,time-first+1u),base=geometryHistoryBase(localRow);
+    uint count=min(RT_FUNCTION_SCORE_SEGMENT,time-first+1u),base=geometryHistoryBase(localRow);
     if(lane==0u) {
         scoreRepresentatives=0u;
         for(uint i=0u;i<count;i++) {
@@ -243,11 +263,13 @@ void geometryAttention() {
 }
 
 void geometryWord() {
-    uint lane=gl_LocalInvocationID.x,word=gl_WorkGroupID.x+gl_WorkGroupID.y*RT_GEOMETRY_DISPATCH_STRIDE;
+    uint lane=gl_LocalInvocationID.x,word=gl_WorkGroupID.x+gl_WorkGroupID.y*RT_FUNCTION_DISPATCH_STRIDE;
     if(word>=V)return;
     float partial=0.0;
     for(uint axis=lane*2u;axis<D;axis+=256u) {
+#if !RT_RESIDENT_OPTIMIZED
         if(!wordBlockHit(word,axis/256u))atomicOr(arithmeticStatus[0],64u);
+#endif
         vec2 pair=geometryWeightPair(1u,parameters[16u],parameters[15u],word,D,axis);
         RTPreparedPair weight=rtPreparePair(pair.x,pair.y);
         partial+=rtDotPair(state[(cfg.rows-1u)*D+axis],state[(cfg.rows-1u)*D+axis+1u],weight);
@@ -293,7 +315,7 @@ void geometryBench() {
     uint id = cfg.checkpoint + gl_GlobalInvocationID.x;
     if (id >= cfg.index) return;
     uint repeats = operation == 9u ? 1u : 256u;
-    float direction = cfg.debug == 2u ? -1.0 : 1.0;
+    float direction = (cfg.debug & 2u) != 0u ? -1.0 : 1.0;
     for (uint i = 0u; i < repeats; ++i) {
         float x = 0.5 + float((id + i) & 255u) / 512.0;
         rayQueryEXT query;
