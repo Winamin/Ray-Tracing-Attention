@@ -156,10 +156,12 @@ public:
     std::unique_ptr<RTArithmeticSpace> geometrySpace;
     Buffer *geometryStatus{}, *geometryScores{};
     VkPipeline geometryPipelines[12]{}, geometryKeyPipeline{};
-    VkPipeline nvfp4Pipelines[3]{};
+    VkPipeline nvfp4Pipelines[6]{};
     Buffer *nvfp4Table{}, *nvfp4Partials{};
     std::array<uint32_t, MODEL_LAYERS> nvfp4Matrices{};
     uint32_t nvfp4BatchRows{};
+    uint32_t nvfp4TokenTile{};
+    uint32_t nvfp4BatchWidth{128u};
     bool nvfp4Head{};
     bool subgroupShuffle{};
     VkPhysicalDeviceLimits deviceLimits{};
@@ -515,8 +517,14 @@ public:
         if (geometryKeyBatch)
             geometryKeyPipeline=e.pipeline("resident_rt_function_key_index",layout,0u,1u,0xffffffffu,wordTile,128u);
         if (nvfp4Table)
+        {
             for (uint32_t stage = 0; stage < 3u; ++stage)
                 nvfp4Pipelines[stage] = e.pipeline("resident_rt_function_nvfp4", layout, stage);
+            for (uint32_t tile : {2u, 4u, 8u})
+                if (tile * RT_NVFP4_COLUMN_TILE * 8u * sizeof(float) + 32u <= deviceLimits.maxComputeSharedMemorySize)
+                    nvfp4Pipelines[tile == 2u ? 3u : tile == 4u ? 4u : 5u] =
+                        e.pipeline(("resident_rt_function_nvfp4_batch" + std::to_string(tile)).c_str(), layout, tile == 2u ? 3u : tile == 4u ? 4u : 5u, 1u, 0xffffffffu, wordTile, nvfp4BatchWidth);
+        }
         for (uint32_t i = 0; i < 35; i++)
             if (i != 2 && i != 4 && i != 5 && i != 10)
                 math[i] = e.pipeline("resident_math", layout, i, 1u, 0xffffffffu, wordTile, i == 16u ? readoutWords * 32u : 128u, featureTile, readoutUnroll, readoutWords, quantization == 4u ? (i == 16u ? p[15] : 0xffffffffu) : 0xffffffffu);

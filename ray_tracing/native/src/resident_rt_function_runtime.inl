@@ -45,6 +45,27 @@ bool supportsNVFP4Shape(uint32_t rows, uint32_t cols) const
 void allocateNVFP4(const std::vector<uint32_t> &p)
 {
     if (!subgroupShuffle) return;
+    nvfp4BatchWidth = deviceLimits.maxComputeWorkGroupInvocations >= 256u && deviceLimits.maxComputeWorkGroupSize[0] >= 256u ? 256u : 128u;
+    if (const char *value = std::getenv("RT_NVFP4_BATCH_WIDTH"))
+    {
+        const std::string requested(value);
+        if (requested == "64") nvfp4BatchWidth = 64u;
+        else if (requested == "128") nvfp4BatchWidth = 128u;
+        else if (requested == "256") nvfp4BatchWidth = 256u;
+        else throw std::runtime_error("RT_NVFP4_BATCH_WIDTH must be 64, 128 or 256");
+        if (nvfp4BatchWidth > deviceLimits.maxComputeWorkGroupInvocations || nvfp4BatchWidth > deviceLimits.maxComputeWorkGroupSize[0])
+            throw std::runtime_error("NVFP4 batch workgroup exceeds the device limit");
+    }
+    if (const char *value = std::getenv("RT_NVFP4_TOKEN_TILE"))
+    {
+        const std::string requested(value);
+        if (requested == "auto") nvfp4TokenTile = 0u;
+        else if (requested == "1") nvfp4TokenTile = 1u;
+        else if (requested == "2") nvfp4TokenTile = 2u;
+        else if (requested == "4") nvfp4TokenTile = 4u;
+        else if (requested == "8") nvfp4TokenTile = 8u;
+        else throw std::runtime_error("RT_NVFP4_TOKEN_TILE must be auto, 1, 2, 4 or 8");
+    }
     uint64_t tablePerToken = 0u, partialsPerToken = 0u;
     for (uint32_t l = 0; l < depth; ++l)
     {
@@ -65,7 +86,18 @@ void allocateNVFP4(const std::vector<uint32_t> &p)
     if (!nvfp4Head && !tablePerToken) return;
 
     uint64_t maxWords = deviceLimits.maxStorageBufferRange / sizeof(float);
-    nvfp4BatchRows = std::min({workRows, matrixBatchRows, deviceLimits.maxComputeWorkGroupCount[1]});
+    // Scratch capacity is independent of the general matrix shader's row tile.
+    // Keep a complete diagnostic/decode batch resident between consumers.
+    uint32_t batchRows = 32u;
+    if (const char *value = std::getenv("RT_NVFP4_BATCH_ROWS"))
+    {
+        const std::string requested(value);
+        if (requested == "8") batchRows = 8u;
+        else if (requested == "16") batchRows = 16u;
+        else if (requested == "32") batchRows = 32u;
+        else throw std::runtime_error("RT_NVFP4_BATCH_ROWS must be 8, 16 or 32");
+    }
+    nvfp4BatchRows = std::min({workRows, batchRows, deviceLimits.maxComputeWorkGroupCount[1]});
     if (tablePerToken)
         nvfp4BatchRows = uint32_t(std::min<uint64_t>(nvfp4BatchRows, maxWords / std::max(tablePerToken, partialsPerToken)));
     // The LM head consumes only the final token of a prompt.
@@ -113,7 +145,12 @@ void projectNVFP4(VkCommandBuffer c, ResidentConfig cfg, std::initializer_list<u
             if (!rows || (matrix != nvHead && !hasNVFP4(cfg.layer, matrix))) continue;
             cfg.index = matrix;
             uint32_t rowTiles = nvfp4Tiles(rows, RT_NVFP4_TILE_ROWS);
-            nvfp4Dispatch(c, cfg, 1u, rowTiles, cfg.rows, nvfp4Tiles(cols, RT_NVFP4_COLUMN_TILE), selected);
+            uint32_t tokenTile = cfg.rows == 1u ? 1u : nvfp4TokenTile ? nvfp4TokenTile
+                : cfg.rows >= 3u ? 4u : 1u;
+            if (tokenTile > 1u && nvfp4Tiles(rows, nvfp4BatchWidth) > deviceLimits.maxComputeWorkGroupCount[0]) tokenTile = 1u;
+            while (tokenTile > 1u && !nvfp4Pipelines[tokenTile == 2u ? 3u : tokenTile == 4u ? 4u : 5u]) tokenTile /= 2u;
+            const uint32_t consumer = tokenTile == 1u ? 1u : tokenTile == 2u ? 3u : tokenTile == 4u ? 4u : 5u;
+            nvfp4Dispatch(c, cfg, consumer, tokenTile == 1u ? rowTiles : nvfp4Tiles(rows, nvfp4BatchWidth), nvfp4Tiles(cfg.rows, tokenTile), nvfp4Tiles(cols, RT_NVFP4_COLUMN_TILE), selected);
             nvfp4Dispatch(c, cfg, 2u, rowTiles, cfg.rows, 1u, selected);
         }
     }

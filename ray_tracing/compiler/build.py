@@ -74,10 +74,13 @@ def build(spec, output=None):
                            'resident_attention_local_block_max','resident_attention_local_block_weights',
                            'resident_attention_local_reference')
         shader_names+=local_split_names
+    shader_names+=tuple('resident_rt_function_nvfp4_batch'+str(tile) for tile in (2,4,8))
     for name in shader_names:
         environment='vulkan1.3' if name in ('resident_batch2','resident_attention','resident_auxiliary') or name in prefill_scratch_names else 'vulkan1.2'
         defines=["-DRT_MANTISSA_SHADER="+str(int(mantissa_backend == "shader"))]
-        source='resident_attention_direct.comp' if name=='resident_attention_local' else name+'.comp'
+        if name.startswith('resident_rt_function_nvfp4_batch'):
+            defines.append('-DRT_NVFP4_TOKEN_BATCH='+name.rsplit('batch',1)[1])
+        source='resident_rt_function_nvfp4.comp' if name.startswith('resident_rt_function_nvfp4_batch') else 'resident_attention_direct.comp' if name=='resident_attention_local' else name+'.comp'
         optimization=['-Os'] if name in local_split_names or name=='resident_attention_prefill_decode' else []
         commands += [[shader_compiler,'-V',*optimization,'--target-env',environment,'-DRT_VECTOR_DECODE='+str(int(vector_decode)),'-I'+str(target),'-I'+str(NATIVE/'shaders'),*defines,str(NATIVE/'shaders'/source),'-o',str(target/(name+'.spv'))],
                      [validator,'--target-env',environment,str(target/(name+'.spv'))]]
