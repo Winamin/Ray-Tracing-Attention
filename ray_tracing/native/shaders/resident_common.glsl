@@ -5,6 +5,7 @@
 #endif
 #extension GL_EXT_ray_query : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_nonuniform_qualifier : require
 layout(local_size_x=128,local_size_x_id=4) in;
 layout(constant_id=0) const uint operation=0u;
 layout(set=0,binding=0) uniform accelerationStructureEXT historyAS[4];
@@ -15,7 +16,7 @@ layout(set=0,binding=4) uniform accelerationStructureEXT scalarAS;
 layout(std430,binding=5) readonly buffer Parameters {uint parameters[];};
 #define RT_COEFFICIENT_ACCESS readonly
 layout(std430,binding=6) RT_COEFFICIENT_ACCESS buffer Matrices {uint values[];} matrices[RT_LAYER_COUNT];
-layout(std430,binding=7) RT_COEFFICIENT_ACCESS buffer Basis {uint basis[];};
+layout(std430,binding=7) RT_COEFFICIENT_ACCESS buffer Basis {uint words[];} basis[RT_BASIS_CHUNKS];
 layout(std430,binding=8) buffer State {float state[];};
 layout(std430,binding=9) buffer Normalized {float normalized[];};
 layout(std430,binding=10) buffer Query {float queries[];};
@@ -57,7 +58,7 @@ const uint WORD_BLOCK_WIDTH=256u,WORD_BLOCKS=RT_HIDDEN_SIZE/WORD_BLOCK_WIDTH;
 const uint WORD_MASK_WORDS=(WORD_BLOCKS+31u)/32u,WORD_MASK=8192u+V;
 const uint WORD_QUEUE=WORD_MASK+V*WORD_MASK_WORDS;
 const uint ROUTE_BANKS=4u,FEATURE_WIDTH=RT_MIDDLE_SIZE,FEATURE_ROW=16u+FEATURE_WIDTH*2u,FEATURE_TILES=(FEATURE_WIDTH+FEATURE_TILE-1u)/FEATURE_TILE;
-shared float reduction[4];
+shared float reduction[16];
 float angularSign(uint bank,uint axis,uint coordinate){return (bitCount(coordinate&(1u<<(bank*2u+axis)))&1)==0?1.0:-1.0;}
 uint featureBanks(){return cfg.padding0==1u?ROUTE_BANKS:1u;}
 #if RT_RESIDENT_OPTIMIZED
@@ -84,8 +85,24 @@ float vocabularyValue(uint word,uint axis);
 float wordValue(uint word,uint axis){
 return tokenEmbedding(word,axis);
 }
-uint wordBits(uint word,uint axis){uint at=word*D+axis;return (basis[at/2u]>>((at%2u)*16u))&65535u;}
-float sum128(float value){value=subgroupAdd(value);if(gl_SubgroupInvocationID==0u)reduction[gl_SubgroupID]=value;barrier();if(gl_LocalInvocationID.x==0u)reduction[0]+=reduction[1]+reduction[2]+reduction[3];barrier();float result=reduction[0];barrier();return result;}
+uint basisWord(uint at){return basis[nonuniformEXT(at>>RT_BASIS_CHUNK_SHIFT)].words[at&(RT_BASIS_CHUNK_WORDS-1u)];}
+uint wordBits(uint word,uint axis){uint at=word*D+axis;return (basisWord(at/2u)>>((at%2u)*16u))&65535u;}
+float sum128(float value){
+    value=subgroupAdd(value);
+    if(gl_SubgroupInvocationID==0u)reduction[gl_SubgroupID]=value;
+    barrier();
+    if(gl_LocalInvocationID.x==0u){
+        // Adreno reports gl_NumSubgroups == 1 even when the workgroup holds
+        // multiple subgroups; derive the count from the built-in sizes.
+        uint subgroups=(gl_WorkGroupSize.x+gl_SubgroupSize-1u)/gl_SubgroupSize;
+        if(subgroups==4u)reduction[0]+=reduction[1]+reduction[2]+reduction[3];
+        else{float total=0.0;for(uint i=0u;i<subgroups;i++)total+=reduction[i];reduction[0]=total;}
+    }
+    barrier();
+    float result=reduction[0];
+    barrier();
+    return result;
+}
 vec2 chart(vec2 pair,float inv){vec2 value=pair*inv;float radius=length(value);float a=log(1.0+radius);return radius>1e-20?.7*a/(1.0+a)*value/radius:vec2(0);}
 vec2 rotation(vec2 pair,float phase){return vec2(pair.x*cos(phase)-pair.y*sin(phase),pair.x*sin(phase)+pair.y*cos(phase));}
 float softplus(float value){return max(value,0.0)+log(1.0+exp(-abs(value)));}

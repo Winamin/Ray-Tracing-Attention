@@ -64,7 +64,7 @@ void recordAttentionGap(uint64_t first)
     {
         if (attentionProfileGaps.size() <= attentionProfileSlot)
             attentionProfileGaps.resize(attentionProfileSlot + 1u);
-        attentionProfileGaps[attentionProfileSlot] += double(first - attentionSegmentEnd) * e.period / 1e6;
+        attentionProfileGaps[attentionProfileSlot] += e.timestampMs(attentionSegmentEnd, first);
     }
 }
 void submitAttentionSegment(VkCommandBuffer &c)
@@ -77,7 +77,7 @@ void submitAttentionSegment(VkCommandBuffer &c)
     check(vkGetQueryPoolResults(e.device, attentionSubmitTimestamps, 0u, 2u, sizeof(stamps), stamps, 8u, VK_QUERY_RESULT_64_BIT), "read attention resource segment");
     recordAttentionGap(stamps[0]);
     attentionSegmentEnd = stamps[1];
-    attentionSplitGPU += double(stamps[1] - stamps[0]) * e.period / 1e6;
+    attentionSplitGPU += e.timestampMs(stamps[0], stamps[1]);
     vkFreeCommandBuffers(e.device, e.pool, 1u, &c);
     c = VK_NULL_HANDLE;
 }
@@ -89,7 +89,7 @@ Measure attentionTiming(Measure final, double previousGPU, double previousWait)
     check(vkGetQueryPoolResults(e.device, attentionSubmitTimestamps, 0u, 1u, sizeof(first), &first, 8u, VK_QUERY_RESULT_64_BIT), "read final attention segment start");
     check(vkGetQueryPoolResults(e.device, e.timestamps, 1u, 1u, sizeof(last), &last, 8u, VK_QUERY_RESULT_64_BIT), "read final attention segment end");
     recordAttentionGap(first);
-    final.gpu = attentionSplitGPU - previousGPU + double(last - first) * e.period / 1e6;
+    final.gpu = attentionSplitGPU - previousGPU + e.timestampMs(first, last);
     final.wall += attentionSplitWait - previousWait;
     return final;
 }
@@ -1038,7 +1038,7 @@ void attentionCheck(uint32_t rows, uint32_t layer)
         {
             uint64_t stamps[2];
             check(vkGetQueryPoolResults(e.device, e.timestamps, 5u, 2u, sizeof(stamps), stamps, 8u, VK_QUERY_RESULT_64_BIT), "read class diagnostic timestamps");
-            double classCost = double(stamps[1] - stamps[0]) * e.period / 1e6;
+            double classCost = e.timestampMs(stamps[0], stamps[1]);
             classMs += classCost;
             attentionClassGPU += classCost;
         }
@@ -1147,7 +1147,7 @@ void attentionCheck(uint32_t rows, uint32_t layer)
         throw std::runtime_error("Full-attention receipt error " + std::to_string(error));
     std::vector<char> output;
     append(output, std::vector<uint32_t>{attentionBackend == 4u ? 0x41544431u : 0x41545231u, rows, count, RT_ATTENTION_HEADS, MODEL_GQA / RT_ATTENTION_HEAD_DIM, RT_ATTENTION_HEAD_DIM, HISTORY_BYTES, attentionBlock, stride, records, uint32_t(legacy), error});
-    append(output, std::vector<double>{double(times[1] - times[0]) * e.period / 1e6, double(times[2] - times[1]) * e.period / 1e6, legacy ? double(times[4] - times[3]) * e.period / 1e6 : 0.0, timing.wall});
+    append(output, std::vector<double>{e.timestampMs(times[0], times[1]), e.timestampMs(times[1], times[2]), legacy ? e.timestampMs(times[3], times[4]) : 0.0, timing.wall});
     output.insert(output.end(), static_cast<char *>(readback->map), static_cast<char *>(readback->map) + total);
     if (classBytes)
         append(output, std::vector<double>{classMs});

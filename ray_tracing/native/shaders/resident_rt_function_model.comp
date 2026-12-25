@@ -23,7 +23,7 @@ uint localHistoryQueries = 0u;
 #include "resident_rt_function_coefficients.glsl"
 #include "resident_rt_function_projection_store.glsl"
 
-#define RT_FUNCTION_WORK_FLOATS 1024u
+#define RT_FUNCTION_WORK_FLOATS 2048u
 
 shared float geometryWork[RT_FUNCTION_WORK_FLOATS];
 shared uint geometryIds[128], geometryQueries[128], historyQueries[128];

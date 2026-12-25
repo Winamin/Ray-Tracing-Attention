@@ -4,14 +4,17 @@ import json
 from pathlib import Path
 from .sources import open_source
 from .export import export
-from .build import build
-from ..runtime.settings import LOCAL, select_model
+from .build import add_features, build
+from ..runtime.settings import LOCAL, configure_environment, select_model
 
 def main(argv=None):
-    p=argparse.ArgumentParser(description=__doc__)
+    p=argparse.ArgumentParser(prog='rt-compile',description=__doc__)
     p.add_argument('source',type=Path,help='GGUF file or Hugging Face safetensors directory')
-    p.add_argument('--output',type=Path);p.add_argument('--inspect',action='store_true');p.add_argument('--no-build',action='store_true');p.add_argument('--activate',action='store_true');p.add_argument('--fp16',action='store_true',help='resolve quantized coefficients to F16 at export time');p.add_argument('--fp16-scope',choices=('all','recurrent_ffn','ffn','ffn_word','geometry'),default='all')
-    args=p.parse_args(argv);src=open_source(args.source)
+    p.add_argument('--output',type=Path);p.add_argument('--inspect',action='store_true');p.add_argument('--no-build',action='store_true');p.add_argument('--activate',action='store_true');p.add_argument('--fp16',action='store_true',help='resolve quantized coefficients to F16 at export time (distinct from --shader-fp16)');p.add_argument('--fp16-scope',choices=('all','recurrent_ffn','ffn','ffn_word','geometry'),default='all')
+    add_features(p)
+    args=p.parse_args(argv)
+    configure_environment(mantissa=args.mantissa,shader_fp16=args.shader_fp16,optimize=args.optimize)
+    src=open_source(args.source)
     if args.inspect:print(json.dumps(src.spec.to_dict(),ensure_ascii=False,indent=2));return
     destination=args.output or LOCAL/'models'/args.source.stem
     if (destination/'optical_model.bin').exists():p.error(f'{destination} already contains a compiled model; choose a new output directory')

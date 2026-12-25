@@ -19,7 +19,7 @@ float nvfp4Scale(uint b) {
     return uintBitsToFloat(((exponent + 120u) << 23u) | (mantissa << 20u));
 }
 uint nvfp4LoadWord(uint kind, uint address) {
-    return kind == 0u ? matrices[cfg.layer].values[address] : basis[address];
+    return kind == 0u ? matrices[cfg.layer].values[address] : basisWord(address);
 }
 const float nvfp4Levels[16] = float[16](0.0,.5,1.0,1.5,2.0,3.0,4.0,6.0,
                                         0.0,-.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0);
@@ -35,11 +35,11 @@ vec2 nvfp4WeightPair(uint kind, uint offset, uint metadata, uint row, uint colum
 }
 // Original GGUF blocks stay packed; only the addressed coefficient is decoded.
 uint coefficientByte(uint kind, uint at) {
-    uint word = kind == 0u ? matrices[cfg.layer].values[at / 4u] : kind == 1u ? basis[at / 4u] : keyGeometry[at / 8u][(at / 4u) % 2u];
+    uint word = kind == 0u ? matrices[cfg.layer].values[at / 4u] : kind == 1u ? basisWord(at / 4u) : keyGeometry[at / 8u][(at / 4u) % 2u];
     return (word >> ((at % 4u) * 8u)) & 255u;
 }
 float coefficientHalf(uint kind, uint at) {
-    uint i = at / 4u, word = kind == 0u ? matrices[cfg.layer].values[i] : kind == 1u ? basis[i] : keyGeometry[i / 2u][i % 2u];
+    uint i = at / 4u, word = kind == 0u ? matrices[cfg.layer].values[i] : kind == 1u ? basisWord(i) : keyGeometry[i / 2u][i % 2u];
     return unpackHalf2x16(word >> ((at % 4u) * 8u)).x;
 }
 float ggufValue(uint bufferKind, uint at, uint type, uint index) {
@@ -90,14 +90,14 @@ float quantizedWeight(uint bufferKind, uint offset, uint metadata, uint row, uin
     return ggufValue(bufferKind, offset * 4u + (linear / 256u) * bytes, type, linear % 256u);
 }
 uint coefficient16(uint kind, uint at) {
-    uint i = at / 4u, word = kind == 0u ? matrices[cfg.layer].values[i] : kind == 1u ? basis[i] : keyGeometry[i / 2u][i % 2u];
+    uint i = at / 4u, word = kind == 0u ? matrices[cfg.layer].values[i] : kind == 1u ? basisWord(i) : keyGeometry[i / 2u][i % 2u];
     return (word >> ((at % 4u) * 8u)) & 65535u;
 }
 uint coefficientWord(uint kind, uint at) {
-    uint i = at / 4u, word = kind == 0u ? matrices[cfg.layer].values[i] : kind == 1u ? basis[i] : keyGeometry[i / 2u][i % 2u];
+    uint i = at / 4u, word = kind == 0u ? matrices[cfg.layer].values[i] : kind == 1u ? basisWord(i) : keyGeometry[i / 2u][i % 2u];
     if(at % 4u == 0u)
         return word;
-    uint next = kind == 0u ? matrices[cfg.layer].values[i + 1u] : kind == 1u ? basis[i + 1u] : keyGeometry[(i + 1u) / 2u][(i + 1u) % 2u];
+    uint next = kind == 0u ? matrices[cfg.layer].values[i + 1u] : kind == 1u ? basisWord(i + 1u) : keyGeometry[(i + 1u) / 2u][(i + 1u) % 2u];
     return (word >> 16u) | (next << 16u);
 }
 uvec2 q4ScaleMin(uint kind, uint at, uint group) {

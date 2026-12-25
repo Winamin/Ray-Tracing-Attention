@@ -8,18 +8,15 @@ import shutil
 import subprocess
 import re
 from .spec import asset_spec
-from ..runtime.settings import LOCAL
+from ..runtime.settings import LOCAL, configure_environment, flag, mantissa_backend as mantissa_setting
 
 NATIVE=Path(__file__).resolve().parents[1]/'native'
 
 def build(spec, output=None):
     spec.validate()
-    mantissa_backend=os.environ.get("RT_MANTISSA_BACKEND", "shader")
-    resident_optimized=os.environ.get("RT_RESIDENT_OPTIMIZED", "1")
-    if resident_optimized not in ("0", "1"):
-        raise ValueError("RT_RESIDENT_OPTIMIZED must be 0 or 1")
-    if mantissa_backend not in ("rt", "shader"):
-        raise ValueError("RT_MANTISSA_BACKEND must be rt or shader")
+    mantissa_backend=mantissa_setting()
+    resident_optimized='1' if flag('RT_OPTIMIZE') else '0'
+    shader_fp16='1' if flag('RT_SHADER_FP16') else '0'
     model_config=''.join(f'#define {name} {value}\n' for name,value in spec.defines().items())
     model_config += f'#define RT_RESIDENT_OPTIMIZED {resident_optimized}\n'
     files=sorted(p for p in NATIVE.rglob('*') if p.is_file())
@@ -27,6 +24,7 @@ def build(spec, output=None):
     digest.update(model_config.encode())
     digest.update(mantissa_backend.encode())
     digest.update(resident_optimized.encode())
+    digest.update(shader_fp16.encode())
     for p in files: digest.update(p.relative_to(NATIVE).as_posix().encode());digest.update(p.read_bytes())
     local_compiler=LOCAL/'tools/glslang/bin/glslangValidator.exe'
     if not local_compiler.exists():local_compiler=LOCAL/'tools/glslang/mingw64/bin/glslangValidator.exe'
@@ -77,7 +75,8 @@ def build(spec, output=None):
     shader_names+=tuple('resident_rt_function_nvfp4_batch'+str(tile) for tile in (2,4,8))
     for name in shader_names:
         environment='vulkan1.3' if name in ('resident_batch2','resident_attention','resident_auxiliary') or name in prefill_scratch_names else 'vulkan1.2'
-        defines=["-DRT_MANTISSA_SHADER="+str(int(mantissa_backend == "shader"))]
+        defines=["-DRT_MANTISSA_SHADER="+str(int(mantissa_backend == "shader")),
+                 "-DRT_FP16="+shader_fp16]
         if name.startswith('resident_rt_function_nvfp4_batch'):
             defines.append('-DRT_NVFP4_TOKEN_BATCH='+name.rsplit('batch',1)[1])
         source='resident_rt_function_nvfp4.comp' if name.startswith('resident_rt_function_nvfp4_batch') else 'resident_attention_direct.comp' if name=='resident_attention_local' else name+'.comp'
@@ -153,8 +152,19 @@ def build(spec, output=None):
     marker.write_text(build_key,encoding='utf8')
     return executable
 
+def add_features(parser):
+    parser.add_argument('--mantissa', choices=('shader','rt'), default=None,
+                        help='mantissa arithmetic: shader (default) or rt triangle intersections')
+    parser.add_argument('--shader-fp16', action=argparse.BooleanOptionalAction, default=None,
+                        help='compute NVFP4 group dots in shader FP16 (requires shaderFloat16)')
+    parser.add_argument('--optimize', action=argparse.BooleanOptionalAction, default=None,
+                        help='resident optimized path, default on; --no-optimize restores history BLAS and eager vocabulary')
+
 def main(argv=None):
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('model',type=Path);p.add_argument('--output',type=Path)
-    args=p.parse_args(argv);print(build(asset_spec(args.model),args.output))
+    p=argparse.ArgumentParser(prog='rt-build',description=__doc__);p.add_argument('model',type=Path);p.add_argument('--output',type=Path)
+    add_features(p)
+    args=p.parse_args(argv)
+    configure_environment(mantissa=args.mantissa,shader_fp16=args.shader_fp16,optimize=args.optimize)
+    print(build(asset_spec(args.model),args.output))
 
 if __name__=='__main__':main()

@@ -307,6 +307,11 @@ class ChatSession:
                      f"累计 {self.stats['requests']} 次请求 / {self.stats['tokens']} token · "
                      f"普通 GPU {number(rate(self.stats['compute_tokens'], self.stats['compute_gpu_ms']), ' t/s')} · "
                      f"缓存 GPU {number(rate(self.stats['cached_tokens'], self.stats['cache_gpu_ms']), ' t/s')}"])
+        if self.native.metadata.get('geometry_mantissa_backend'):
+            rows.append(
+                f"几何算术：尾数 {self.native.metadata['geometry_mantissa_backend']} · "
+                f"Shader FP16 {'开' if self.native.metadata.get('shader_fp16') else '关'} · "
+                f"查询计数 {'开' if self.native.metadata.get('rt_query_counters_enabled') else '关'}")
         self.console.panel("Ray Tracing Attention 状态", rows)
         if self.last:
             last = self.last

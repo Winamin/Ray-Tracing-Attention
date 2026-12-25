@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import numpy as np
 
+from .settings import flag, mantissa_backend as mantissa_setting
+
 class ResidentRuntime:
     def __init__(self,asset,capacity=300,cache=True,routing="rt_full",aperture=.08,word_tile=32,feature_tile=8,readout_unroll=1,readout_words=4,prefill_batch=512,matrix_rows=8,attention_backend="standard",attention_block=128,attention_stats=False,mlp_backend="standard",attention_v_members=False):
         asset=Path(asset).resolve()
@@ -17,9 +19,8 @@ class ResidentRuntime:
         from ..compiler.spec import asset_spec
         from ..compiler.build import build
         spec=asset_spec(asset.parent)
-        mantissa_backend=os.environ.get("RT_MANTISSA_BACKEND", "shader")
-        if mantissa_backend not in ("rt", "shader"):
-            raise ValueError("RT_MANTISSA_BACKEND must be rt or shader")
+        mantissa_backend=mantissa_setting()
+        shader_fp16=flag("RT_SHADER_FP16")
         self.model_spec=spec
         if attention_backend not in ('standard','standard_fp32','grouped_rt','grouped_rt_dense','grouped_rt_local','grouped_rt_tc','rt_function'):
             raise ValueError('Unknown attention backend')
@@ -107,6 +108,7 @@ class ResidentRuntime:
                 if mode&2097152 else 'radix-4 coefficient products')
         if attention_backend=='rt_function' or mlp_backend=='rt_function':
             self.metadata["geometry_mantissa_backend"]=mantissa_backend
+            self.metadata['shader_fp16']=shader_fp16
             self.metadata.update(geometry_arithmetic='triangle_intersection_distance',
                 geometry_exponential='4096_segment_piecewise_linear',vocabulary_compute='rt_function',
                 geometry_dot_method='nvfp4_triangle_table' if mode&2097152 else 'triangle_mantissa_radix4',

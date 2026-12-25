@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -61,6 +62,7 @@ public:
     VkQueue queue{};
     VkPhysicalDeviceMemoryProperties memory{};
     uint32_t family{}, alignment{}, capacity{}, width{};
+    uint32_t subgroupSize{}, timestampValidBits{};
     float period{};
     std::string deviceName;
     VkCommandPool pool{};
@@ -68,6 +70,19 @@ public:
     VkQueryPool timestamps{};
     uint32_t timestampCount{};
     bool cooperativeMatrix{}, cooperativeMatrix2{};
+    bool descriptorIndexing{}, asUpdateAfterBind{}, storageBufferUpdateAfterBind{}, ssboNonUniformIndexing{}, shaderFloat16{};
+    VkDeviceSize maxMemoryAllocationSize{~VkDeviceSize(0)};
+    uint32_t maxPerStageDescriptorAS{}, maxDescriptorSetAS{}, maxPerStageDescriptorUABAS{}, maxDescriptorSetUABAS{};
+    bool updateAfterBind() const { return descriptorIndexing && asUpdateAfterBind && storageBufferUpdateAfterBind; }
+    uint64_t timestampDelta(uint64_t start, uint64_t end) const
+    {
+        if (timestampValidBits >= 64u)
+            return end - start;
+        if (!timestampValidBits)
+            return 0u;
+        return (end - start) & ((uint64_t(1) << timestampValidBits) - 1u);
+    }
+    double timestampMs(uint64_t start, uint64_t end) const { return double(timestampDelta(start, end)) * period / 1e6; }
     uint32_t maxComputeInvocations{},maxComputeSizeX{},maxComputeSharedMemory{};
     bool supportsWorkgroup(uint32_t invocations,uint64_t sharedBytes)const{
         return invocations<=maxComputeInvocations&&invocations<=maxComputeSizeX&&sharedBytes<=maxComputeSharedMemory;
@@ -132,6 +147,8 @@ public:
         vkGetBufferMemoryRequirements2(device, &request, &requirements);
         auto req = requirements.memoryRequirements;
         b->allocationSize = req.size;
+        if (size > maxMemoryAllocationSize || req.size > maxMemoryAllocationSize)
+            throw std::runtime_error("Buffer exceeds device maxMemoryAllocationSize (" + std::to_string(uint64_t(maxMemoryAllocationSize)) + " bytes)");
         VkMemoryPropertyFlags want = host ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         uint32_t type = ~0u;
         for (uint32_t i = 0; i < memory.memoryTypeCount; i++)
@@ -374,18 +391,69 @@ public:
         check(vkEnumeratePhysicalDevices(instance, &count, nullptr), "count GPU");
         std::vector<VkPhysicalDevice> gpus(count);
         check(vkEnumeratePhysicalDevices(instance, &count, gpus.data()), "list GPU");
+        auto hasExtension = [](const std::vector<VkExtensionProperties> &list, const char *name)
+        { return std::any_of(list.begin(), list.end(), [&](const auto &p) { return std::strcmp(p.extensionName, name) == 0; }); };
+        auto supportsRtFunction = [&](VkPhysicalDevice gpu)
+        {
+            VkPhysicalDeviceProperties p{};
+            vkGetPhysicalDeviceProperties(gpu, &p);
+            if (p.apiVersion < VK_MAKE_VERSION(1, 2, 0))
+                return false;
+            uint32_t extensionCount = 0;
+            vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensionCount, nullptr);
+            std::vector<VkExtensionProperties> extensions(extensionCount);
+            vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensionCount, extensions.data());
+            for (const char *name : {"VK_KHR_acceleration_structure", "VK_KHR_ray_query", "VK_KHR_deferred_host_operations"})
+                if (!hasExtension(extensions, name))
+                    return false;
+            VkPhysicalDeviceBufferDeviceAddressFeatures address{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+            VkPhysicalDeviceAccelerationStructureFeaturesKHR as{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+            VkPhysicalDeviceRayQueryFeaturesKHR rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+            rq.pNext = &as;
+            as.pNext = &address;
+            VkPhysicalDeviceFeatures2 queried{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            queried.pNext = &rq;
+            vkGetPhysicalDeviceFeatures2(gpu, &queried);
+            if (!rq.rayQuery || !as.accelerationStructure || !address.bufferDeviceAddress)
+                return false;
+            VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+            VkPhysicalDeviceFeatures2 queried12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            queried12.pNext = &v12;
+            vkGetPhysicalDeviceFeatures2(gpu, &queried12);
+            if (!v12.descriptorIndexing || !v12.shaderStorageBufferArrayNonUniformIndexing)
+                return false;
+            VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+            VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            properties.pNext = &subgroup;
+            vkGetPhysicalDeviceProperties2(gpu, &properties);
+            const VkSubgroupFeatureFlags required = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+                                                    VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+                                                    VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+            if (!(subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) || (subgroup.supportedOperations & required) != required)
+                return false;
+            return subgroup.subgroupSize == 32u || subgroup.subgroupSize == 64u || subgroup.subgroupSize == 128u;
+        };
+        VkPhysicalDevice chosen{};
         for (auto gpu : gpus)
         {
-            VkPhysicalDeviceProperties p;
+            VkPhysicalDeviceProperties p{};
             vkGetPhysicalDeviceProperties(gpu, &p);
-            if (p.vendorID == 0x10de)
+            if (p.vendorID == 0x10de && supportsRtFunction(gpu))
             {
-                physical = gpu;
+                chosen = gpu;
                 break;
             }
         }
-        if (!physical)
-            throw std::runtime_error("NVIDIA RT GPU required for this benchmark");
+        if (!chosen)
+            for (auto gpu : gpus)
+                if (supportsRtFunction(gpu))
+                {
+                    chosen = gpu;
+                    break;
+                }
+        if (!chosen)
+            throw std::runtime_error("Vulkan device with ray query, acceleration structures, buffer device address, and 32/64/128-lane arithmetic compute subgroups required");
+        physical = chosen;
         VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceShaderIntegerDotProductPropertiesKHR dotProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES_KHR};
         if (integerDot)
@@ -401,8 +469,23 @@ public:
         maxComputeInvocations=props.properties.limits.maxComputeWorkGroupInvocations;
         maxComputeSizeX=props.properties.limits.maxComputeWorkGroupSize[0];
         maxComputeSharedMemory=props.properties.limits.maxComputeSharedMemorySize;
-        if (subgroup.subgroupSize != 32 || !(subgroup.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT))
-            throw std::runtime_error("32-lane arithmetic subgroups required");
+        subgroupSize = subgroup.subgroupSize;
+        const VkSubgroupFeatureFlags requiredSubgroup = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+                                                        VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+                                                        VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+        if ((subgroupSize != 32u && subgroupSize != 64u && subgroupSize != 128u) ||
+            !(subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) || (subgroup.supportedOperations & requiredSubgroup) != requiredSubgroup)
+            throw std::runtime_error("Arithmetic, vote, ballot and shuffle compute subgroups of size 32, 64 or 128 required");
+        maxPerStageDescriptorAS = asProps.maxPerStageDescriptorAccelerationStructures;
+        maxDescriptorSetAS = asProps.maxDescriptorSetAccelerationStructures;
+        maxPerStageDescriptorUABAS = asProps.maxPerStageDescriptorUpdateAfterBindAccelerationStructures;
+        maxDescriptorSetUABAS = asProps.maxDescriptorSetUpdateAfterBindAccelerationStructures;
+        VkPhysicalDeviceMaintenance3Properties maintenance3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+        VkPhysicalDeviceProperties2 memoryProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        memoryProps.pNext = &maintenance3;
+        vkGetPhysicalDeviceProperties2(physical, &memoryProps);
+        if (maintenance3.maxMemoryAllocationSize)
+            maxMemoryAllocationSize = maintenance3.maxMemoryAllocationSize;
         if (integerDot && !dotProps.integerDotProduct4x8BitPackedSignedAccelerated)
             throw std::runtime_error("Hardware packed signed integer dot product required");
         VkPhysicalDeviceBufferDeviceAddressFeatures address{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
@@ -449,6 +532,19 @@ public:
         vkGetPhysicalDeviceFeatures2(physical, &features);
         if (!rq.rayQuery || !as.accelerationStructure || !address.bufferDeviceAddress)
             throw std::runtime_error("Vulkan RT unavailable");
+        VkPhysicalDeviceVulkan12Features v12Query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        VkPhysicalDeviceFeatures2 features12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        features12.pNext = &v12Query;
+        vkGetPhysicalDeviceFeatures2(physical, &features12);
+        descriptorIndexing = v12Query.descriptorIndexing != VK_FALSE;
+        storageBufferUpdateAfterBind = v12Query.descriptorBindingStorageBufferUpdateAfterBind != VK_FALSE;
+        ssboNonUniformIndexing = v12Query.shaderStorageBufferArrayNonUniformIndexing != VK_FALSE;
+        shaderFloat16 = v12Query.shaderFloat16 != VK_FALSE;
+        const char *fp16 = std::getenv("RT_SHADER_FP16");
+        if (!fp16) fp16 = std::getenv("RT_FP16");
+        if (fp16 && std::strcmp(fp16, "1") == 0 && !shaderFloat16)
+            throw std::runtime_error("RT_SHADER_FP16=1 requires Vulkan shaderFloat16 support");
+        asUpdateAfterBind = as.descriptorBindingAccelerationStructureUpdateAfterBind != VK_FALSE;
         if (integerDot && !dot.shaderIntegerDotProduct)
             throw std::runtime_error("Integer dot product unavailable");
         cooperativeMatrix = hasCooperative && half.shaderFloat16 && coop.cooperativeMatrix;
@@ -500,20 +596,52 @@ public:
             vectorDecode.cooperativeMatrixDecodeVector = VK_TRUE;
             storage16.pNext = &vectorDecode;
         }
+        const bool useUpdateAfterBind = updateAfterBind();
+        VkPhysicalDeviceVulkan12Features v12Create{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        const bool useDescriptorIndexing = descriptorIndexing && ssboNonUniformIndexing;
+        if (useDescriptorIndexing)
+        {
+            v12Create.descriptorIndexing = VK_TRUE;
+            v12Create.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+        }
+        if (shaderFloat16)
+            v12Create.shaderFloat16 = VK_TRUE;
+        if (useUpdateAfterBind)
+        {
+            v12Create.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+            as.descriptorBindingAccelerationStructureUpdateAfterBind = VK_TRUE;
+        }
         if (integerDot)
             address.pNext = &dot;
+        if (useDescriptorIndexing || shaderFloat16)
+        {
+            if (cooperativeMatrix2 && cooperativeMatrix)
+                (hasVector ? vectorDecode.pNext : storage16.pNext) = &v12Create;
+            else if (cooperativeMatrix)
+                coop.pNext = &v12Create;
+            else if (integerDot)
+                dot.pNext = &v12Create;
+            else
+                address.pNext = &v12Create;
+        }
         vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, nullptr);
         std::vector<VkQueueFamilyProperties> families(count);
         vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families.data());
         family = ~0u;
+        uint32_t bestTimestampBits = 0;
         for (uint32_t i = 0; i < count; i++)
-            if ((families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && families[i].timestampValidBits == 64)
+        {
+            if (!(families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) || !families[i].timestampValidBits)
+                continue;
+            if (family == ~0u || families[i].timestampValidBits > bestTimestampBits)
             {
                 family = i;
-                break;
+                bestTimestampBits = families[i].timestampValidBits;
             }
+        }
         if (family == ~0u)
-            throw std::runtime_error("Timestamp compute queue unavailable");
+            throw std::runtime_error("Timestamp-capable compute queue unavailable");
+        timestampValidBits = std::min(bestTimestampBits, 64u);
         float priority = 1;
         VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         qi.queueFamilyIndex = family;
@@ -584,7 +712,7 @@ public:
         double wall = submit(c);
         uint64_t stamps[2];
         check(vkGetQueryPoolResults(device, timestamps, 0, 2, 16, stamps, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "read optical timing");
-        return {double(stamps[1] - stamps[0]) * period / 1e6, wall};
+        return {timestampMs(stamps[0], stamps[1]), wall};
     }
     ~Engine()
     {

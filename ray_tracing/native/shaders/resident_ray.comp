@@ -1,45 +1,30 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "resident_common.glsl"
-rayQueryEXT ray;
 shared float scores[256], weights[256];
 shared float tileMaximum, tileReference, previousScale;
 layout(constant_id = 1) const uint wordRayBatch = 32u;
 shared vec3 wordOrigin, wordDirection;
 shared uint wordLensValid;
-void startLens(uint bank, vec3 o, vec3 d) {
-    uint mask = 1u << (bank % 8u);
-    switch (bank / 8u) {
-    case 0u:
-        rayQueryInitializeEXT(ray, lensAS[0], gl_RayFlagsOpaqueEXT, mask, o, .00001, d, 8.0);
-        break;
-    case 1u:
-        rayQueryInitializeEXT(ray, lensAS[1], gl_RayFlagsOpaqueEXT, mask, o, .00001, d, 8.0);
-        break;
-    case 2u:
-        rayQueryInitializeEXT(ray, lensAS[2], gl_RayFlagsOpaqueEXT, mask, o, .00001, d, 8.0);
-        break;
-    default:
-        rayQueryInitializeEXT(ray, lensAS[3], gl_RayFlagsOpaqueEXT, mask, o, .00001, d, 8.0);
-    }
-}
-void startWord(vec3 o, vec3 d) {
-    rayQueryInitializeEXT(ray, wordAS[0], gl_RayFlagsNoOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, 255u, o,
-                          .00001, d, 8.0);
-}
 vec3 lensPoint(uint at) {
     return vec3(lensVertices[at], lensVertices[at + 1u], lensVertices[at + 2u]);
 }
 bool throughLens(uint bank, uint domain, vec4 emission, out vec3 o, out vec3 d, out float total, out uvec2 receipt) {
+    // Adreno's compiler rejects ray queries initialized in one function and
+    // proceeded in another; keep this query local to the function.
+    rayQueryEXT ray;
     o = vec3(emission.xy + vec2(float(domain) * 4.0, 0), 0);
     d = normalize(vec3(emission.zw, 1));
     total = 0;
     receipt = uvec2(0xffffffffu);
+    uint mask = 1u << (bank % 8u);
     uint base = domain == cfg.depth ? parameters[7] : parameters[32u + (domain % parameters[1]) * 64u + 5u],
          instance = lensIndex(domain, bank);
     float eta = 1.0 + .02 / (1.0 + exp(-pf(base + bank * 8u + 6u)));
     for (uint face = 0u; face < 2u; face++) {
-        startLens(bank, o, d);
+        // Adreno's compiler rejects control-flow selection among acceleration
+        // structure array elements; direct array indexing is accepted.
+        rayQueryInitializeEXT(ray, lensAS[bank / 8u], gl_RayFlagsOpaqueEXT, mask, o, .00001, d, 8.0);
         while (rayQueryProceedEXT(ray)) {
         }
         if (rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionTriangleEXT)
@@ -66,13 +51,14 @@ bool throughLens(uint bank, uint domain, vec4 emission, out vec3 o, out vec3 d, 
     return d.z > 0;
 }
 float scalarValue(uint bits) {
+    rayQueryEXT scalarRay;
     vec2 cell = 2.0 * vec2(bits % 256u, bits / 256u);
-    rayQueryInitializeEXT(ray, scalarAS, gl_RayFlagsOpaqueEXT, 255u, vec3(cell + vec2(.25), -4), .00001, vec3(0, 0, 1),
-                          8.0);
-    while (rayQueryProceedEXT(ray)) {
+    rayQueryInitializeEXT(scalarRay, scalarAS, gl_RayFlagsOpaqueEXT, 255u, vec3(cell + vec2(.25), -4), .00001,
+                          vec3(0, 0, 1), 8.0);
+    while (rayQueryProceedEXT(scalarRay)) {
     }
-    if (rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionTriangleEXT ||
-        rayQueryGetIntersectionPrimitiveIndexEXT(ray, true) != bits) {
+    if (rayQueryGetIntersectionTypeEXT(scalarRay, true) != gl_RayQueryCommittedIntersectionTriangleEXT ||
+        rayQueryGetIntersectionPrimitiveIndexEXT(scalarRay, true) != bits) {
         atomicOr(control[3], 16u);
         return 0;
     }
@@ -84,6 +70,7 @@ float scalarValue(uint bits) {
     return -16.0 * reflected.x / max(1.0 - reflected.z, 1e-20);
 }
 void main() {
+    rayQueryEXT ray;
     if (stopped())
         return;
     uint lane = gl_LocalInvocationID.x, job = gl_WorkGroupID.x, row = gl_WorkGroupID.y, base = blockBase();
@@ -298,7 +285,8 @@ void main() {
         vec3 o = wordOrigin, d = wordDirection;
         o.x -= float(cfg.depth) * 4.0;
         o.x += float(instance) * 4.0;
-        startWord(o, d);
+        rayQueryInitializeEXT(ray, wordAS[0], gl_RayFlagsNoOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, 255u, o,
+                              .00001, d, 8.0);
         uint count = 0u;
         while (rayQueryProceedEXT(ray)) {
             if (rayQueryGetIntersectionTypeEXT(ray, false) != gl_RayQueryCandidateIntersectionAABBEXT)

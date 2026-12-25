@@ -9,6 +9,25 @@ layout(constant_id = 7) const uint readoutWords = 4u;
 const uint matrixUnroll = matrixRows == 1u ? 4u : 1u;
 shared float strongestSignals[128];
 shared uint strongestTokens[128];
+shared float group32Scratch[128];
+// Some Adreno driver compilers crash on shader subgroup shuffles inside this
+// module; a shared-memory tree gives the same 32-lane group sum. The 32-lane
+// fast path below is unchanged and stays bit-exact on NVIDIA.
+float group32Sum(float value) {
+    if (gl_SubgroupSize == 32u)
+        return subgroupAdd(value);
+    uint lane = gl_LocalInvocationID.x, group = lane & ~31u, local = lane & 31u;
+    group32Scratch[lane] = value;
+    barrier();
+    for (uint stride = 16u; stride != 0u; stride >>= 1u) {
+        if (local < stride)
+            group32Scratch[group + local] += group32Scratch[group + local + stride];
+        barrier();
+    }
+    float result = group32Scratch[group];
+    barrier();
+    return result;
+}
 #include "resident_history_quant.glsl"
 // Aligned vector input loads follow llama.cpp's Vulkan quantized matvec.
 // These aliases use the existing descriptors and keep the scalar storage layout.
@@ -79,8 +98,9 @@ void main() {
         return;
     }
     if (operation == 2u) {
-        uint requested = projectionKind == 0xffffffffu ? cfg.index : projectionKind, matrixIndex = requested,
-             channel = job * 4u + gl_SubgroupID, thread = gl_SubgroupInvocationID;
+        uint requested = projectionKind == 0xffffffffu ? cfg.index : projectionKind, matrixIndex = requested;
+        uint channel = job * 4u + lane / 32u;
+        uint thread = lane & 31u;
         bool full = parameters[base + 26u] == 1u;
         uint queryWidth = full ? Q : RT_STATE_KEY_WIDTH, keyWidth = full ? RT_GQA_WIDTH : RT_STATE_KEY_WIDTH;
         uint currentWidth = full ? Q : S, gateWidth = full ? (RT_ATTENTION_GATE == 1 ? Q : 0u) : S,
@@ -138,8 +158,8 @@ void main() {
         [[unroll]] for (uint r = 0u; r < matrixRows; r++) {
             if (row + r >= cfg.rows)
                 continue;
-            float signal = subgroupAdd(dot(received[r * 2u] + received[r * 2u + 1u], vec4(1))),
-                  upSignal = subgroupAdd(dot(upReceived[r * 2u] + upReceived[r * 2u + 1u], vec4(1)));
+            float signal = group32Sum(dot(received[r * 2u] + received[r * 2u + 1u], vec4(1))),
+                  upSignal = group32Sum(dot(upReceived[r * 2u] + upReceived[r * 2u + 1u], vec4(1)));
             if (thread == 0u) {
                 uint at = (row + r) * D + channel;
                 if (matrixIndex == 0u) {
@@ -426,11 +446,15 @@ void main() {
     if (operation == 18u) {
         uint head = job;
         float a = 0, b = 0;
-        for (uint c = lane; c < D; c += 128u) {
-            float x = normalized[row * D + c];
-            a += x * quantizedWeight(0u, parameters[base + 36u], parameters[base + 40u], head, D, c);
-            b += x * quantizedWeight(0u, parameters[base + 35u], parameters[base + 39u], head, D, c);
-        }
+        // Adreno's shader compiler miscompiles two inlined quantizedWeight calls
+        // in one loop (the second accumulation reads garbage); separate loops
+        // produce identical arithmetic on every backend.
+        for (uint c = lane; c < D; c += 128u)
+            a += normalized[row * D + c] *
+                 quantizedWeight(0u, parameters[base + 36u], parameters[base + 40u], head, D, c);
+        for (uint c = lane; c < D; c += 128u)
+            b += normalized[row * D + c] *
+                 quantizedWeight(0u, parameters[base + 35u], parameters[base + 39u], head, D, c);
         a = sum128(a);
         b = sum128(b);
         if (lane == 0u) {
@@ -486,36 +510,90 @@ void main() {
         return;
     }
     if (operation == 21u) {
-        uint value = job * 4u + gl_SubgroupID, head = row, c = gl_SubgroupInvocationID;
+        uint head = row, c = gl_SubgroupInvocationID;
+        if (gl_SubgroupSize == 32u) {
+            uint value = job * 4u + gl_SubgroupID;
+            if (value >= HD)
+                return;
+            uint offset = recurrentOffset(head, value);
+            vec2 s0 = fieldPair(offset + c * 2u), s1 = fieldPair(offset + (c + 32u) * 2u);
+            for (uint t = 0u; t < cfg.rows; t++) {
+                float decay = auxiliary[t * H * 2u + head * 2u], beta = auxiliary[t * H * 2u + head * 2u + 1u];
+                s0 *= decay;
+                s1 *= decay;
+                uint axis = head * HD + c * 2u;
+                vec2 k0 = vec2(frame(t, S + axis), frame(t, S + axis + 1u)),
+                     k1 = vec2(frame(t, S + axis + 64u), frame(t, S + axis + 65u));
+                vec2 p0 = signedEnergy(k0, s0, true), p1 = signedEnergy(k1, s1, true), m0 = signedEnergy(k0, s0, false),
+                     m1 = signedEnergy(k1, s1, false);
+                float received = subgroupAdd(p0.x + p0.y + p1.x + p1.y) - subgroupAdd(m0.x + m0.y + m1.x + m1.y);
+                float delta = (frame(t, 2u * S + head * HD + value) - received) * beta;
+                s0 += k0 * delta;
+                s1 += k1 * delta;
+                vec2 q0 = vec2(frame(t, axis), frame(t, axis + 1u)) / sqrt(float(HD)),
+                     q1 = vec2(frame(t, axis + 64u), frame(t, axis + 65u)) / sqrt(float(HD));
+                p0 = signedEnergy(q0, s0, true);
+                p1 = signedEnergy(q1, s1, true);
+                m0 = signedEnergy(q0, s0, false);
+                m1 = signedEnergy(q1, s1, false);
+                float signal = subgroupAdd(p0.x + p0.y + p1.x + p1.y) - subgroupAdd(m0.x + m0.y + m1.x + m1.y);
+                if (c == 0u)
+                    detector[t * A + head * HD + value] = signal;
+            }
+            writeField(offset + c * 2u, s0);
+            writeField(offset + (c + 32u) * 2u, s1);
+            return;
+        }
+        uint groups = 128u / gl_SubgroupSize;
+        uint value = job * groups + gl_SubgroupID;
         if (value >= HD)
             return;
         uint offset = recurrentOffset(head, value);
-        vec2 s0 = fieldPair(offset + c * 2u), s1 = fieldPair(offset + (c + 32u) * 2u);
+        vec2 s[2] = vec2[2](vec2(0.0), vec2(0.0));
+        for (uint j = 0u; j < 2u; j++) {
+            uint pair = c + j * gl_SubgroupSize;
+            if (pair < HD / 2u)
+                s[j] = fieldPair(offset + pair * 2u);
+        }
         for (uint t = 0u; t < cfg.rows; t++) {
             float decay = auxiliary[t * H * 2u + head * 2u], beta = auxiliary[t * H * 2u + head * 2u + 1u];
-            s0 *= decay;
-            s1 *= decay;
-            uint axis = head * HD + c * 2u;
-            vec2 k0 = vec2(frame(t, S + axis), frame(t, S + axis + 1u)),
-                 k1 = vec2(frame(t, S + axis + 64u), frame(t, S + axis + 65u));
-            vec2 p0 = signedEnergy(k0, s0, true), p1 = signedEnergy(k1, s1, true), m0 = signedEnergy(k0, s0, false),
-                 m1 = signedEnergy(k1, s1, false);
-            float received = subgroupAdd(p0.x + p0.y + p1.x + p1.y) - subgroupAdd(m0.x + m0.y + m1.x + m1.y);
+            vec2 k[2] = vec2[2](vec2(0.0), vec2(0.0));
+            float positive = 0.0, negative = 0.0;
+            for (uint j = 0u; j < 2u; j++) {
+                uint pair = c + j * gl_SubgroupSize;
+                if (pair < HD / 2u) {
+                    s[j] *= decay;
+                    uint axis = head * HD + pair * 2u;
+                    k[j] = vec2(frame(t, S + axis), frame(t, S + axis + 1u));
+                    vec2 p = signedEnergy(k[j], s[j], true), m = signedEnergy(k[j], s[j], false);
+                    positive += p.x + p.y;
+                    negative += m.x + m.y;
+                }
+            }
+            float received = subgroupAdd(positive) - subgroupAdd(negative);
             float delta = (frame(t, 2u * S + head * HD + value) - received) * beta;
-            s0 += k0 * delta;
-            s1 += k1 * delta;
-            vec2 q0 = vec2(frame(t, axis), frame(t, axis + 1u)) / sqrt(float(HD)),
-                 q1 = vec2(frame(t, axis + 64u), frame(t, axis + 65u)) / sqrt(float(HD));
-            p0 = signedEnergy(q0, s0, true);
-            p1 = signedEnergy(q1, s1, true);
-            m0 = signedEnergy(q0, s0, false);
-            m1 = signedEnergy(q1, s1, false);
-            float signal = subgroupAdd(p0.x + p0.y + p1.x + p1.y) - subgroupAdd(m0.x + m0.y + m1.x + m1.y);
+            positive = 0.0;
+            negative = 0.0;
+            for (uint j = 0u; j < 2u; j++) {
+                uint pair = c + j * gl_SubgroupSize;
+                if (pair < HD / 2u) {
+                    s[j] += k[j] * delta;
+                    uint axis = head * HD + pair * 2u;
+                    vec2 q = vec2(frame(t, axis), frame(t, axis + 1u)) / sqrt(float(HD));
+                    vec2 p = signedEnergy(q, s[j], true), m = signedEnergy(q, s[j], false);
+                    positive += p.x + p.y;
+                    negative += m.x + m.y;
+                }
+            }
+            float signal = subgroupAdd(positive) - subgroupAdd(negative);
             if (c == 0u)
                 detector[t * A + head * HD + value] = signal;
         }
-        writeField(offset + c * 2u, s0);
-        writeField(offset + (c + 32u) * 2u, s1);
+        for (uint j = 0u; j < 2u; j++) {
+            uint pair = c + j * gl_SubgroupSize;
+            if (pair < HD / 2u)
+                writeField(offset + pair * 2u, s[j]);
+        }
         return;
     }
 

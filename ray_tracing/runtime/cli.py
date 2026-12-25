@@ -13,7 +13,7 @@ if __package__:
     from .formatting import mib, number, rate
     from .session import ChatSession, HELP, MAX_TOKENS
     from .prompt_encoder import LocalPromptEncoder
-    from .settings import default_model, LOCAL
+    from .settings import default_model, LOCAL, configure_environment
     from .resident_runtime import ResidentRuntime
     from .telemetry import EventLog, GpuMonitor
 else:
@@ -21,7 +21,7 @@ else:
     from formatting import mib, number, rate
     from session import ChatSession, HELP, MAX_TOKENS
     from prompt_encoder import LocalPromptEncoder
-    from settings import default_model, LOCAL
+    from settings import default_model, LOCAL, configure_environment
     from resident_runtime import ResidentRuntime
     from telemetry import EventLog, GpuMonitor
 
@@ -41,7 +41,7 @@ def positive_int(value):
 
 
 def parser():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    p = argparse.ArgumentParser(prog="rt-chat", description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--asset", type=Path, default=ACTIVE_OUTPUT / "optical_model.bin")
     p.add_argument("--model", type=Path, help="分词器目录；默认使用 RT 资产目录中的分词器")
     source = p.add_mutually_exclusive_group()
@@ -56,10 +56,22 @@ def parser():
                    help="Prefill 并行位置数；按绝对位置批量写入和查询 Tree")
     p.add_argument("--prefill-matrix-rows", type=int, choices=(4,8,16), default=8,
                    help="共享一组量化权重的 token 数")
-    p.add_argument("--attention-backend", choices=("standard","standard_fp32","grouped_rt","grouped_rt_dense","grouped_rt_local","grouped_rt_tc","rt_function"), default="standard",
-                   help="Attention 算法：原版、FP32 对照、RT 分组聚合或 rt_function 几何求交")
-    p.add_argument("--mlp-backend", choices=("standard","rt_transmission","rt_function"), default="standard",
-                   help="MLP 算法：原矩阵、固定透射或 rt_function 求交 SwiGLU")
+    p.add_argument("--backend", choices=("standard","rt_function"), default=argparse.SUPPRESS,
+                   help="快捷选择 Attention 与 MLP 后端：standard（默认）或 rt_function")
+    p.add_argument("--attention-backend", choices=("standard","standard_fp32","grouped_rt","grouped_rt_dense","grouped_rt_local","grouped_rt_tc","rt_function"),
+                   default=argparse.SUPPRESS, metavar="BACKEND",
+                   help="Attention 算法（高级，覆盖 --backend）：standard、grouped_rt* 或 rt_function")
+    p.add_argument("--mlp-backend", choices=("standard","rt_transmission","rt_function"),
+                   default=argparse.SUPPRESS, metavar="BACKEND",
+                   help="MLP 算法（高级，覆盖 --backend）：standard、rt_transmission 或 rt_function")
+    p.add_argument("--mantissa", choices=("shader","rt"), default=argparse.SUPPRESS,
+                   help="rt_function 尾数计算：shader（默认）或 rt 三角形求交")
+    p.add_argument("--shader-fp16", action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS,
+                   help="rt_function 的 NVFP4 内积使用 FP16 ALU（需 shaderFloat16）")
+    p.add_argument("--optimize", action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS,
+                   help="常驻优化路径（默认开启）；--no-optimize 恢复历史 BLAS 与逐查询计数")
+    p.add_argument("--query-stats", action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS,
+                   help="开启 RT 查询计数（性能测量时关闭）")
     p.add_argument("--attention-block", type=int, choices=(128,256,512), default=128,
                    help="每个完整 attention 回执覆盖的历史位置数")
     p.add_argument("--attention-v-members", action=argparse.BooleanOptionalAction, default=False,
@@ -92,6 +104,14 @@ def main(argv=None):
             stream.reconfigure(encoding="utf8")
     p = parser()
     args = p.parse_args(argv)
+    configure_environment(
+        mantissa=getattr(args, "mantissa", None),
+        shader_fp16=getattr(args, "shader_fp16", None),
+        optimize=getattr(args, "optimize", None),
+        query_stats=getattr(args, "query_stats", None),
+    )
+    attention_backend = getattr(args, "attention_backend", None) or getattr(args, "backend", None) or "standard"
+    mlp_backend = getattr(args, "mlp_backend", None) or getattr(args, "backend", None) or "standard"
     if not math.isfinite(args.sample_interval) or args.sample_interval < .2 or not 0 < args.aperture <= 2:
         p.error("采样间隔至少 0.2 秒；aperture 范围 (0,2]。")
     if args.benchmark and args.prompt is None and args.prompt_file is None:
@@ -115,7 +135,7 @@ def main(argv=None):
                                  aperture=args.aperture, word_tile=args.word_tile, feature_tile=args.feature_tile,
                                  readout_unroll=args.readout_unroll, readout_words=args.readout_words,
                                  prefill_batch=args.prefill_batch,matrix_rows=args.prefill_matrix_rows,
-                                 attention_backend=args.attention_backend,attention_block=args.attention_block,mlp_backend=args.mlp_backend,
+                                 attention_backend=attention_backend,attention_block=args.attention_block,mlp_backend=mlp_backend,
                                  attention_v_members=args.attention_v_members)
         session = ChatSession(native, encoder, args, console, monitor, log)
         monitor.progress("idle")

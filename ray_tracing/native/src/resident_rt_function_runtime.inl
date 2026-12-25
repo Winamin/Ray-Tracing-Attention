@@ -527,7 +527,7 @@ void geometryAttentionCheck(uint32_t rows,uint32_t count,uint32_t layer,uint32_t
     std::vector<char> response;
     append(response,std::vector<uint32_t>{0x41544731u,rows,count,RT_ATTENTION_HEADS,MODEL_GQA/RT_ATTENTION_HEAD_DIM,
         RT_ATTENTION_HEAD_DIM,HISTORY_BYTES,RT_HISTORY_MICRO_SEGMENT,geometryScoreStride,0u,0u,error});
-    append(response,std::vector<double>{double(times[1]-times[0])*e.period/1e6,0.0,0.0,ms(started)});
+    append(response,std::vector<double>{e.timestampMs(times[0],times[1]),0.0,0.0,ms(started)});
     auto* data=static_cast<char*>(readback->map);response.insert(response.end(),data,data+total);
     reply(response);
 }

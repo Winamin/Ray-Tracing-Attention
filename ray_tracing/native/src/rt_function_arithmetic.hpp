@@ -287,7 +287,7 @@ public:
         auto counters = e.download<uint32_t>(status, 4u);
         if (counters[0]) throw std::runtime_error("Geometry arithmetic intersection error " + std::to_string(counters[0]));
         auto output = e.download<float>(values, resultCount, uint64_t(resultFirst) * sizeof(float));
-        return {std::move(output), uint64_t(counters[1]) | (uint64_t(counters[2]) << 32u), double(times[1] - times[0]) * e.period / 1e6, ms(started)};
+        return {std::move(output), uint64_t(counters[1]) | (uint64_t(counters[2]) << 32u), e.timestampMs(times[0], times[1]), ms(started)};
     }
 
     ~RTFunctionProgram()

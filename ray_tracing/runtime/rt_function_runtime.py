@@ -1,3 +1,4 @@
+"""Independent rt_function arithmetic worker; no language-model assets required."""
 from pathlib import Path
 import os
 import struct
@@ -23,6 +24,7 @@ class RTFunctionRuntime:
     def __init__(self):
         from ..compiler.build import build
         from ..compiler.spec import ModelSpec
+        from .settings import flag, mantissa_backend
 
         # The existing build system supplies the worker and its SPIR-V. This
         # small specification is only a build configuration, not a loaded model.
@@ -49,7 +51,8 @@ class RTFunctionRuntime:
                 'pair_planes': 0, 'pair_templates': 0, 'pair_instances': 0,
                 'model_loaded': False,
             }
-            self.metadata["mantissa_backend"] = os.environ.get("RT_MANTISSA_BACKEND", "shader")
+            self.metadata["mantissa_backend"] = mantissa_backend()
+            self.metadata["shader_fp16"] = flag("RT_SHADER_FP16")
             if self.metadata["mantissa_backend"] == "shader":
                 self.metadata.update(dot_product="shader_mantissa_radix4", product_triangles=0)
         except BaseException:

@@ -1,6 +1,8 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#extension GL_KHR_shader_subgroup_shuffle : require
+#if RT_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 #include "resident_common.glsl"
 
 layout(set = 0, binding = 46) uniform accelerationStructureEXT arithmeticAS;
@@ -15,6 +17,12 @@ layout(std430, binding = 57) buffer GeometryFP4Partials {
 };
 // Each workgroup covers one column tile per coordinate in the triangle query.
 shared uint fp4WideTiles[RT_PRODUCT_COORDINATES];
+#if RT_NVFP4_TOKEN_BATCH <= 1
+// The single-token consumer stages its input table in shared memory. Dynamic
+// subgroup lane shuffles crash Adreno's shader compiler; shared reads are an
+// exact-value substitute and give identical products.
+shared float fp4TileTable[RT_NVFP4_COLUMN_TILE * 8u];
+#endif
 uint rtLocalQueries = 0u;
 #define RT_FUNCTION_LOCAL_COUNTER
 #if RT_RESIDENT_OPTIMIZED
@@ -102,6 +110,11 @@ void buildTable(Projection p, uint token) {
         // range-safe route: 128 * 6 * 448 * 2^108 < 2^127 for every fast tile.
         if (magnitude != 0u && (magnitude < 0x01000000u || magnitude >= 0x75800000u))
             atomicOr(fp4WideTiles[(localFirst + i) / RT_NVFP4_COLUMN_TILE], 1u);
+#if RT_FP16
+        // The FP16 inner product stores up to 6*|v| in binary16.
+        if (magnitude >= 0x46000000u)
+            atomicOr(fp4WideTiles[(localFirst + i) / RT_NVFP4_COLUMN_TILE], 1u);
+#endif
         if (!rtFinite(v)) {
             rtInvalid(8u);
             continue;
@@ -145,6 +158,7 @@ bool wideTile(Projection p, uint token, uint columnTile) {
     return fp4Table[(token * p.columns + columnTile * RT_NVFP4_COLUMN_TILE) * 8u] != 0.0;
 }
 
+#if RT_NVFP4_TOKEN_BATCH <= 1
 void projectTile(Projection p, uint token, uint channel, uint columnTile) {
 #if !RT_RESIDENT_OPTIMIZED
     if (channel < p.channels && cfg.index == 7u && (columnTile & 1u) == 0u && !wordBlockHit(channel, columnTile / 2u))
@@ -154,7 +168,6 @@ void projectTile(Projection p, uint token, uint channel, uint columnTile) {
     // The reducer computes wide tiles directly and does not read their partials.
     if (wideTile(p, token, columnTile))
         return;
-    // Keep all 32 shuffle sources active for a partial output tile.
     uint sourceRow = physicalWeightRow(coefficientMode(p.format), min(channel, p.channels - 1u));
     uint base = nvfp4WordAddress(p.weight, p.format, sourceRow, p.columns, 0u);
     uint stride = nvfp4WordAddress(p.weight, p.format, sourceRow, p.columns, 1u) - base;
@@ -162,27 +175,45 @@ void projectTile(Projection p, uint token, uint channel, uint columnTile) {
     uint blocks = min(RT_NVFP4_COLUMN_TILE, p.columns - first) / RT_NVFP4_BLOCK_COLUMNS;
     uint bank = uint(cfg.index == 7u);
     base += (first / RT_NVFP4_BLOCK_COLUMNS) * RT_NVFP4_BLOCK_WORDS * stride;
+    uint tableColumns = min(RT_NVFP4_COLUMN_TILE, p.columns - first);
+    uint tableFloats = tableColumns * 8u;
+    uint tableBase = (token * p.columns + first) * 8u;
+    for (uint index = gl_LocalInvocationIndex; index < tableFloats; index += gl_WorkGroupSize.x)
+        fp4TileTable[index] = fp4Table[tableBase + index];
+    barrier();
     float sum = 0.0;
     for (uint block = 0u; block < blocks; ++block) {
         uint at = base + block * RT_NVFP4_BLOCK_WORDS * stride;
         uint scales = nvfp4LoadWord(bank, at);
         for (uint group = 0u; group < 4u; ++group) {
-            uint k = first + block * RT_NVFP4_BLOCK_COLUMNS + group * 16u;
             uint low = nvfp4LoadWord(bank, at + (1u + group * 2u) * stride);
             uint high = nvfp4LoadWord(bank, at + (2u + group * 2u) * stride);
+#if RT_FP16
+            float16_t dot = float16_t(0.0);
+#else
             float dot = 0.0;
+#endif
             for (uint part = 0u; part < 4u; ++part) {
-                // The warp holds the eight E2M1 magnitudes of four inputs.
-                uint lookup = (token * p.columns + k + part * 4u) * 8u;
-                float entry = fp4Table[lookup + gl_SubgroupInvocationID];
                 uint packed = (part & 1u) == 0u ? low : high;
+                uint tableAt = (block * RT_NVFP4_BLOCK_COLUMNS + group * 16u + part * 4u) * 8u;
                 for (uint i = 0u; i < 4u; ++i) {
                     uint code = (packed >> (8u * i + 4u * (part >> 1u))) & 15u;
-                    float product = subgroupShuffle(entry, i * 8u + (code & 7u));
+                    float product = fp4TileTable[tableAt + i * 8u + (code & 7u)];
+#if RT_FP16
+                    float16_t term = float16_t(product);
+                    if ((code & 8u) != 0u)
+                        term = -term;
+                    dot += term;
+#else
                     dot += uintBitsToFloat(floatBitsToUint(product) ^ ((code & 8u) << 28u));
+#endif
                 }
             }
+#if RT_FP16
+            sum = fma(float(dot), nvfp4Scale((scales >> (8u * group)) & 255u), sum);
+#else
             sum = fma(dot, nvfp4Scale((scales >> (8u * group)) & 255u), sum);
+#endif
         }
     }
     if (channel < p.channels) {
@@ -190,6 +221,7 @@ void projectTile(Projection p, uint token, uint channel, uint columnTile) {
         fp4Partials[(token * columnTiles + columnTile) * p.channels + channel] = sum;
     }
 }
+#endif
 
 #if RT_NVFP4_TOKEN_BATCH > 1
 // The batch consumers keep each output lane's packed coefficients live while
@@ -201,9 +233,15 @@ const uint batchTokenCount = operation == 3u ? 2u : operation == 4u ? 4u : 8u;
 #if RT_NVFP4_TOKEN_BATCH == 2
 #define BatchVector vec2
 #define BatchBits uvec2
+#if RT_FP16
+#define BatchHalf f16vec2
+#endif
 #else
 #define BatchVector vec4
 #define BatchBits uvec4
+#if RT_FP16
+#define BatchHalf f16vec4
+#endif
 #endif
 shared BatchVector batchVector[RT_NVFP4_COLUMN_TILE * 8u];
 #else
@@ -249,17 +287,33 @@ void projectTokenTile(Projection p, uint firstToken, uint channel, uint columnTi
             uint k = block * RT_NVFP4_BLOCK_COLUMNS + group * 16u;
             uint low = nvfp4LoadWord(bank, at + (1u + group * 2u) * stride);
             uint high = nvfp4LoadWord(bank, at + (2u + group * 2u) * stride);
+#if RT_FP16
+            BatchHalf dots = BatchHalf(0.0);
+#else
             BatchVector dots = BatchVector(0.0);
+#endif
             for (uint part = 0u; part < 4u; ++part) {
                 uint packed = (part & 1u) == 0u ? low : high;
                 for (uint i = 0u; i < 4u; ++i) {
                     uint code = (packed >> (8u * i + 4u * (part >> 1u))) & 15u;
                     uint lookup = (k + part * 4u + i) * 8u + (code & 7u);
                     BatchVector product = batchVector[lookup];
+#if RT_FP16
+                    BatchHalf term = BatchHalf(product);
+                    if ((code & 8u) != 0u)
+                        dots -= term;
+                    else
+                        dots += term;
+#else
                     dots += uintBitsToFloat(floatBitsToUint(product) ^ BatchBits((code & 8u) << 28u));
+#endif
                 }
             }
+#if RT_FP16
+            sums = fma(BatchVector(dots), BatchVector(nvfp4Scale((scales >> (8u * group)) & 255u)), sums);
+#else
             sums = fma(dots, BatchVector(nvfp4Scale((scales >> (8u * group)) & 255u)), sums);
+#endif
         }
     }
     if (channel < p.channels) {
@@ -321,19 +375,39 @@ void projectTokenTile(Projection p, uint firstToken, uint channel, uint columnTi
             uint k = block * RT_NVFP4_BLOCK_COLUMNS + group * 16u;
             uint low = nvfp4LoadWord(bank, at + (1u + group * 2u) * stride);
             uint high = nvfp4LoadWord(bank, at + (2u + group * 2u) * stride);
+#if RT_FP16
+            f16vec4 dots = f16vec4(0.0), dotsHigh = f16vec4(0.0);
+#else
             vec4 dots = vec4(0.0), dotsHigh = vec4(0.0);
+#endif
             for (uint part = 0u; part < 4u; ++part) {
                 uint packed = (part & 1u) == 0u ? low : high;
                 for (uint i = 0u; i < 4u; ++i) {
                     uint code = (packed >> (8u * i + 4u * (part >> 1u))) & 15u;
                     uint lookup = (k + part * 4u + i) * 8u + (code & 7u);
                     vec4 product = batchVector[lookup];
+#if RT_FP16
+                    f16vec4 term = f16vec4(product), termHigh = f16vec4(batchVectorHigh[lookup]);
+                    if ((code & 8u) != 0u) {
+                        dots -= term;
+                        dotsHigh -= termHigh;
+                    } else {
+                        dots += term;
+                        dotsHigh += termHigh;
+                    }
+#else
                     dots += uintBitsToFloat(floatBitsToUint(product) ^ uvec4((code & 8u) << 28u));
                     dotsHigh += uintBitsToFloat(floatBitsToUint(batchVectorHigh[lookup]) ^ uvec4((code & 8u) << 28u));
+#endif
                 }
             }
+#if RT_FP16
+            sums = fma(vec4(dots), vec4(nvfp4Scale((scales >> (8u * group)) & 255u)), sums);
+            sumsHigh = fma(vec4(dotsHigh), vec4(nvfp4Scale((scales >> (8u * group)) & 255u)), sumsHigh);
+#else
             sums = fma(dots, vec4(nvfp4Scale((scales >> (8u * group)) & 255u)), sums);
             sumsHigh = fma(dotsHigh, vec4(nvfp4Scale((scales >> (8u * group)) & 255u)), sumsHigh);
+#endif
         }
     }
     if (channel < p.channels) {
@@ -512,11 +586,12 @@ void main() {
     uint channel = gl_GlobalInvocationID.x;
     if (operation == 0u)
         buildTable(p, token);
-    else if (operation == 1u)
-        projectTile(p, token, channel, gl_WorkGroupID.z);
 #if RT_NVFP4_TOKEN_BATCH > 1
     else if (operation >= 3u && operation <= 5u)
         projectTokenTile(p, token * batchTokenCount, channel, gl_WorkGroupID.z);
+#else
+    else if (operation == 1u)
+        projectTile(p, token, channel, gl_WorkGroupID.z);
 #endif
     else
         finishProjection(p, token, channel);
@@ -530,7 +605,10 @@ void main() {
             return;
 #endif
         uint count = subgroupAdd(rtLocalQueries);
-        if (subgroupElect() && count != 0u && atomicAdd(arithmeticStatus[1], count) > 0xffffffffu - count)
-            atomicAdd(arithmeticStatus[2], 1u);
+        if (subgroupElect() && count != 0u) {
+            uint old = atomicAdd(arithmeticStatus[1], count);
+            if (old > 0xffffffffu - count)
+                atomicAdd(arithmeticStatus[2], 1u);
+        }
     }
 }

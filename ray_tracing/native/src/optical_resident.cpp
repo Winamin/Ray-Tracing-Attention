@@ -29,6 +29,12 @@ static bool readExact(std::ifstream &stream, char *destination, size_t bytes)
     }
     return true;
 }
+
+static const char *environment(const char *name, const char *alias = nullptr)
+{
+    const char *value = std::getenv(name);
+    return value ? value : (alias ? std::getenv(alias) : nullptr);
+}
 class ResidentHistory : public ShapeMesh
 {
     static constexpr uint32_t verticesPerSlot = 3u * RT_HISTORY_PLANE_TRIANGLES;
@@ -209,7 +215,7 @@ public:
     std::unique_ptr<ShapeMesh> lenses, scalars, features;
     std::unique_ptr<VocabularyGeometry> words;
     std::unique_ptr<MLPTransmissionGeometry> mlpSurfaces;
-    Buffer *parameters{}, *matrices{}, *basis{}, *propagation{}, *keyGeometry{}, *state{}, *normalized{}, *query{}, *key{}, *decoded{}, *geometry{}, *slots{}, *rays{}, *hits{}, *paths{}, *detector{}, *physical{}, *wordDecoded{}, *wordResult{}, *baseChart{}, *feedForward{}, *auxiliary{}, *prompt{}, *control{}, *audit{}, *readback{}, *featureWork{}, *featureRays{}, *featureDown{}, *partialDown{};
+    Buffer *parameters{}, *propagation{}, *keyGeometry{}, *state{}, *normalized{}, *query{}, *key{}, *decoded{}, *geometry{}, *slots{}, *rays{}, *hits{}, *paths{}, *detector{}, *physical{}, *wordDecoded{}, *wordResult{}, *baseChart{}, *feedForward{}, *auxiliary{}, *prompt{}, *control{}, *audit{}, *readback{}, *featureWork{}, *featureRays{}, *featureDown{}, *partialDown{};
     uint64_t featureTraceRows{}, featureReuseRows{};
     VkDescriptorSetLayout setLayout{};
     VkPipelineLayout layout{};
@@ -235,6 +241,8 @@ public:
     uint32_t gpuFieldPosition{};
     std::array<uint32_t, 2> stops{};
     std::vector<VkDescriptorBufferInfo> layerMatrices;
+    std::vector<Buffer *> layerMatrixBuffers, basisChunks;
+    uint64_t matrixBytesTotal{}, basisBytesTotal{};
     std::vector<uint32_t> heads;
     std::vector<std::array<VkPipeline, 2>> outputPipelines;
     double setupGPU{};
@@ -263,7 +271,8 @@ public:
         rtTransmissionMLP = mlpBackend == "rt_transmission";
         geometricMLP = mlpBackend == "rt_function";
         lazyWordScene = RT_RESIDENT_OPTIMIZED && (geometricMLP || attentionBackend == 6u);
-        geometryQueryStatsEnabled = std::getenv("RT_FUNCTION_QUERY_STATS") && std::string(std::getenv("RT_FUNCTION_QUERY_STATS")) == "1";
+        const char *queryStats = environment("RT_QUERY_STATS", "RT_FUNCTION_QUERY_STATS");
+        geometryQueryStatsEnabled = queryStats && std::string(queryStats) == "1";
         if(const char* value=std::getenv("RT_LOCAL_PARALLEL_NORMALIZE")){
             std::string mode(value);
             if(mode=="0")attentionLocalParallelNormalize=0u;
@@ -299,11 +308,11 @@ public:
         middle = header[3];
         quantization = header[5];
         step = header[8];
-        std::vector<uint32_t> p(header[6]), m(header[7]);
+        std::vector<uint32_t> p(header[6]);
         inputFile.read(reinterpret_cast<char *>(p.data()), p.size() * 4);
         std::ifstream matrixFile(model.parent_path() / "geometry_weights.bin", std::ios::binary);
-        if (!readExact(matrixFile, reinterpret_cast<char *>(m.data()), m.size() * 4))
-            throw std::runtime_error("Truncated geometric weights");
+        if (!matrixFile)
+            throw std::runtime_error("Missing geometric weights");
         if (!inputFile)
             throw std::runtime_error("Truncated resident parameters");
         if (p[11] != 1)
@@ -322,43 +331,35 @@ public:
 
         wideCooperative = e.cooperativeMatrix2 && RT_ATTENTION_HEAD_DIM % 32u == 0u && !(std::getenv("RT_PREFILL_COOPERATIVE") && std::string(std::getenv("RT_PREFILL_COOPERATIVE")) != "2");
         const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        const VkDeviceSize matrixBytes = m.size() * sizeof(uint32_t);
-        const VkDeviceSize matrixAlignment = std::max<VkDeviceSize>(sizeof(uint32_t), deviceLimits.minStorageBufferOffsetAlignment);
-        std::vector<VkBufferCopy> matrixRanges;
-        matrixRanges.reserve(depth);
-        VkDeviceSize alignedBytes = 0;
-        bool directUpload = true;
+        const uint64_t matrixBytes = uint64_t(header[7]) * sizeof(uint32_t);
+        parameters = e.buffer(p.size() * sizeof(uint32_t), usage);
+        e.upload(parameters, p.data(), parameters->size);
+        layerMatrixBuffers.reserve(depth);
         for (uint32_t l = 0; l < depth; l++)
         {
             uint32_t base = 32 + l * 64;
-            VkDeviceSize offset = VkDeviceSize(p[base + 27]) * sizeof(uint32_t);
-            VkDeviceSize range = VkDeviceSize(p[base + 28]) * sizeof(uint32_t);
+            uint64_t offset = uint64_t(p[base + 27]) * sizeof(uint32_t);
+            uint64_t range = uint64_t(p[base + 28]) * sizeof(uint32_t);
             if (!range || range > deviceLimits.maxStorageBufferRange || offset > matrixBytes || range > matrixBytes - offset)
                 throw std::runtime_error("Invalid model weight range at layer " + std::to_string(l));
-            directUpload &= offset % matrixAlignment == 0u;
-            VkDeviceSize alignedOffset = (alignedBytes + matrixAlignment - 1u) / matrixAlignment * matrixAlignment;
-            matrixRanges.push_back({offset, alignedOffset, range});
-            alignedBytes = alignedOffset + range;
+            if (range > e.maxMemoryAllocationSize)
+                throw std::runtime_error("Model layer weight exceeds device maxMemoryAllocationSize at layer " + std::to_string(l));
+            std::vector<uint32_t> layerWords(size_t(range / sizeof(uint32_t)));
+            matrixFile.seekg(std::streamoff(offset), std::ios::beg);
+            if (!matrixFile || !readExact(matrixFile, reinterpret_cast<char *>(layerWords.data()), size_t(range)))
+                throw std::runtime_error("Truncated geometric weights at layer " + std::to_string(l));
+            Buffer *layer = e.buffer(range, usage);
+            e.upload(layer, layerWords.data(), range);
+            layerMatrixBuffers.push_back(layer);
+            layerMatrices.push_back({layer->handle, 0, range});
+            matrixBytesTotal += range;
             heads.push_back(p[base + 23]);
         }
-        parameters = e.buffer(p.size() * sizeof(uint32_t), usage);
-        matrices = e.buffer(directUpload ? matrixBytes : alignedBytes, usage);
-        e.upload(parameters, p.data(), parameters->size);
-        if (directUpload)
-            e.upload(matrices, m.data(), matrixBytes);
-        const auto *matrixData = reinterpret_cast<const char *>(m.data());
-        for (const auto &range : matrixRanges)
-        {
-            // Layer-local matrix indices stay unchanged when the device needs padding.
-            VkDeviceSize offset = directUpload ? range.srcOffset : range.dstOffset;
-            if (!directUpload)
-                e.upload(matrices, matrixData + range.srcOffset, range.size, offset);
-            layerMatrices.push_back({matrices->handle, offset, range.size});
-        }
-        m.clear();
-        m.shrink_to_fit();
         history = std::make_unique<ResidentHistory>(e);
-        keyGeometry = e.buffer(size_t(std::max(1u, MODEL_FULL)) * capacity * HISTORY_BYTES, usage);
+        const uint64_t keyGeometryBytes = uint64_t(std::max(1u, MODEL_FULL)) * capacity * HISTORY_BYTES;
+        if (keyGeometryBytes > deviceLimits.maxStorageBufferRange || keyGeometryBytes > e.maxMemoryAllocationSize)
+            throw std::runtime_error("History key geometry exceeds device storage limits; reduce --capacity");
+        keyGeometry = e.buffer(size_t(keyGeometryBytes), usage);
         lenses = std::make_unique<ShapeMesh>(e, sparseRouting ? (depth + 1) * 32 : MODEL_FULL + 1, 12, sparseRouting ? 4 : 1, false, true);
         uint64_t beforeWord = e.allocated;
         if (!lazyWordScene)
@@ -397,16 +398,29 @@ public:
         headFile.read(reinterpret_cast<char *>(shape), 8);
         if (!headFile || std::memcmp(basisMagic, quantization == 4u ? "RTBASQ01" : "RTBAS001", 8) || shape[0] != MODEL_V || shape[1] != MODEL_D)
             throw std::runtime_error("Complete model vocabulary basis required");
-        size_t basisBytes = std::filesystem::file_size(source) - 16u;
-        if (!basisBytes || basisBytes % sizeof(uint32_t) != 0u || basisBytes > deviceLimits.maxStorageBufferRange)
+        size_t basisBytes = size_t(std::filesystem::file_size(source) - 16u);
+        if (!basisBytes || basisBytes % sizeof(uint32_t) != 0u)
             throw std::runtime_error("Invalid model vocabulary storage range");
-        std::vector<uint32_t> basisHost(basisBytes / 4u);
-        if (!readExact(headFile, reinterpret_cast<char *>(basisHost.data()), basisBytes))
-            throw std::runtime_error("Truncated original word basis");
-        basis = e.buffer(basisHost.size() * 4, usage);
-        e.upload(basis, basisHost.data(), basis->size);
-        basisHost.clear();
-        basisHost.shrink_to_fit();
+        const uint64_t basisWordsTotal = basisBytes / sizeof(uint32_t);
+        const uint64_t chunkWords = RT_BASIS_CHUNK_WORDS;
+        const uint64_t chunkCount64 = (basisWordsTotal + chunkWords - 1u) / chunkWords;
+        if (!chunkCount64 || chunkCount64 > RT_BASIS_CHUNKS || chunkWords * sizeof(uint32_t) > deviceLimits.maxStorageBufferRange ||
+            chunkWords * sizeof(uint32_t) > e.maxMemoryAllocationSize)
+            throw std::runtime_error("Model vocabulary basis exceeds chunked storage limits");
+        const uint32_t chunkCount = uint32_t(chunkCount64);
+        basisChunks.reserve(chunkCount);
+        for (uint32_t c = 0; c < chunkCount; c++)
+        {
+            uint64_t first = uint64_t(c) * chunkWords;
+            size_t words = size_t(std::min<uint64_t>(chunkWords, basisWordsTotal - first));
+            std::vector<uint32_t> host(words);
+            if (!readExact(headFile, reinterpret_cast<char *>(host.data()), words * sizeof(uint32_t)))
+                throw std::runtime_error("Truncated original word basis");
+            Buffer *chunk = e.buffer(words * sizeof(uint32_t), usage);
+            e.upload(chunk, host.data(), chunk->size);
+            basisChunks.push_back(chunk);
+            basisBytesTotal += chunk->size;
+        }
         auto floats = [&](size_t n)
         { return e.buffer(n * 4, usage); };
         propagation = floats(size_t(MODEL_RECURRENT) * (MODEL_STATE_HEADS * 128 * 128 + MODEL_S * 9) + size_t(workRows) * MODEL_S * 3);
@@ -473,7 +487,7 @@ public:
         VkDescriptorSetLayoutBinding bindings[58]{};
         VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 0u},
                                       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0u}};
-        uint32_t bindingCount = 0;
+        uint32_t bindingCount = 0, asDescriptorTotal = 0;
         for (uint32_t i = 0; i < residentBindingCount(); i++)
         {
             if (!usesResidentBinding(i)) continue;
@@ -481,10 +495,36 @@ public:
             uint32_t count = residentBindingSize(i);
             bindings[bindingCount++] = {i, type, count, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
             sizes[type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? 1u : 0u].descriptorCount += count * (depth + 1u);
+            if (type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+                asDescriptorTotal += count;
         }
+        const bool useUpdateAfterBind = e.updateAfterBind();
+        if (useUpdateAfterBind)
+        {
+            if (asDescriptorTotal > e.maxDescriptorSetUABAS)
+                throw std::runtime_error("Resident acceleration structure descriptors exceed device update-after-bind limit");
+        }
+        else
+        {
+            if (asDescriptorTotal > e.maxDescriptorSetAS)
+                throw std::runtime_error("Resident acceleration structure descriptors (" + std::to_string(asDescriptorTotal) + ") exceed device limit " + std::to_string(e.maxDescriptorSetAS) + "; update-after-bind descriptor indexing required");
+            for (uint32_t i = 0; i < bindingCount; i++)
+                if (bindings[i].descriptorType == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR && bindings[i].descriptorCount > e.maxPerStageDescriptorAS)
+                    throw std::runtime_error("Resident acceleration structure binding exceeds device per-stage limit");
+        }
+        VkDescriptorSetLayoutBindingFlagsCreateInfo bindingFlagsInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+        std::vector<VkDescriptorBindingFlags> bindingFlags;
         VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         sl.bindingCount = bindingCount;
         sl.pBindings = bindings;
+        if (useUpdateAfterBind)
+        {
+            bindingFlags.assign(bindingCount, VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
+            bindingFlagsInfo.bindingCount = bindingCount;
+            bindingFlagsInfo.pBindingFlags = bindingFlags.data();
+            sl.pNext = &bindingFlagsInfo;
+            sl.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+        }
         check(vkCreateDescriptorSetLayout(e.device, &sl, nullptr, &setLayout), "resident set layout");
         VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ResidentConfig)};
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -494,6 +534,8 @@ public:
         pl.pPushConstantRanges = &pc;
         check(vkCreatePipelineLayout(e.device, &pl, nullptr, &layout), "resident pipeline layout");
         VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        if (useUpdateAfterBind)
+            pool.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
         pool.maxSets = depth + 1;
         pool.poolSizeCount = 2;
         pool.pPoolSizes = sizes;
@@ -659,7 +701,10 @@ public:
         auto start = Clock::now();
 
         const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        auto *newPaths = e.buffer(size_t(MODEL_FULL) * next * HISTORY_BYTES, usage);
+        const uint64_t nextPathsBytes = uint64_t(MODEL_FULL) * next * HISTORY_BYTES;
+        if (nextPathsBytes > deviceLimits.maxStorageBufferRange || nextPathsBytes > e.maxMemoryAllocationSize)
+            throw std::runtime_error("History key geometry for requested capacity exceeds device storage limits");
+        auto *newPaths = e.buffer(size_t(nextPathsBytes), usage);
         auto *newSlots = e.buffer(size_t(MODEL_FULL) * next * 8u, usage);
         auto *newHits = e.buffer(size_t(workRows) * (next + 1u) * 4u, usage);
         auto *newPrompt = e.buffer(size_t(next) * 4u, usage);
@@ -749,7 +794,7 @@ public:
     }
     uint32_t residentBindingSize(uint32_t i) const
     {
-        return i == 6u || i == 32u ? depth : i == 0u || i == 1u || i == 3u ? 4u : 1u;
+        return i == 6u || i == 32u ? depth : i == 7u ? RT_BASIS_CHUNKS : i == 0u || i == 1u || i == 3u ? 4u : 1u;
     }
     void bind(VkDescriptorSet target, bool initial, uint32_t layer = 0)
     {
@@ -778,10 +823,16 @@ public:
         }
         const auto *keys = geometryKeyBatch && !initial && fullLayer(layer) ? &geometryKeyLayers[fullIndex(layer)] : nullptr;
         Buffer *wordVertices = words ? words->vertices : scalars->vertices;
-        Buffer *buffers[58]{nullptr, nullptr, propagation, nullptr, nullptr, parameters, matrices, basis, state, normalized, query, key, keyGeometry, initial && words ? words->vertices : history->vertices, decoded, geometry, slots, rays, hits, paths, detector, physical, wordDecoded, scalars->vertices, wordResult, lenses->vertices, baseChart, feedForward, auxiliary, prompt, control, audit, nullptr, features ? features->vertices : scalars->vertices, featureWork, featureRays, featureDown, partialDown, wordVertices, nullptr, pathPayload, pathScoreWork ? pathScoreWork : pathScoreDummy, attentionReceipts, nullptr, prefillDecodedData?prefillDecodedData:attentionClassScratch, prefillDecodedMeta?prefillDecodedMeta:classPayload, nullptr, geometryStatus, geometryScores,
+        Buffer *buffers[58]{nullptr, nullptr, propagation, nullptr, nullptr, parameters, nullptr, nullptr, state, normalized, query, key, keyGeometry, initial && words ? words->vertices : history->vertices, decoded, geometry, slots, rays, hits, paths, detector, physical, wordDecoded, scalars->vertices, wordResult, lenses->vertices, baseChart, feedForward, auxiliary, prompt, control, audit, nullptr, features ? features->vertices : scalars->vertices, featureWork, featureRays, featureDown, partialDown, wordVertices, nullptr, pathPayload, pathScoreWork ? pathScoreWork : pathScoreDummy, attentionReceipts, nullptr, prefillDecodedData?prefillDecodedData:attentionClassScratch, prefillDecodedMeta?prefillDecodedMeta:classPayload, nullptr, geometryStatus, geometryScores,
                             keys ? keys->classes : attentionClassDummy, nullptr, nullptr, keys ? keys->scene->vertices : scalars->vertices,
                             geometryKeyBatch ? geometryKeyBatch->vertices : nullptr, geometryKeyWork, nullptr, nvfp4Table, nvfp4Partials};
         VkDescriptorBufferInfo infos[58]{};
+        VkDescriptorBufferInfo basisInfos[RT_BASIS_CHUNKS]{};
+        for (uint32_t c = 0; c < RT_BASIS_CHUNKS; c++)
+        {
+            Buffer *chunk = basisChunks[std::min<uint32_t>(c, uint32_t(basisChunks.size() - 1u))];
+            basisInfos[c] = {chunk->handle, 0, chunk->size};
+        }
         VkWriteDescriptorSet writes[58]{};
         uint32_t writeCount = 0;
         for (uint32_t i = 0; i < residentBindingCount(); i++)
@@ -806,6 +857,8 @@ public:
             }
             else if (i == 6u)
                 w.pBufferInfo = layerMatrices.data();
+            else if (i == 7u)
+                w.pBufferInfo = basisInfos;
             else
             {
                 if (buffers[i]->size > deviceLimits.maxStorageBufferRange)
@@ -1341,7 +1394,10 @@ public:
             mark(c, cfg, 3);
             mark(c, cfg, 4);
             cfg.stage = 21;
-            launch(c, math, cfg, 32, MODEL_STATE_HEADS);
+            // resident_math op21 covers HD=128 values per head; each workgroup
+            // has 128 threads, so it owns 128 / subgroupSize subgroups.
+            uint32_t recurrentValuesPerWorkgroup = 128u / e.subgroupSize;
+            launch(c, math, cfg, 128u / recurrentValuesPerWorkgroup, MODEL_STATE_HEADS);
             mark(c, cfg, 5);
             cfg.stage = 15;
             launch(c, math, cfg, MODEL_STATE_HEADS, cfg.rows);
@@ -1925,8 +1981,8 @@ public:
                     uint64_t stamps[7];
                     check(vkGetQueryPoolResults(e.device, e.timestamps, 2u + batch * (depth * 7u + 4u) + l * 7u, 7u, sizeof(stamps), stamps, 8u, VK_QUERY_RESULT_64_BIT), "read prefill layer timing");
                     for (uint32_t i = 0; i < 6u; i++)
-                        phases[i] += double(stamps[i + 1u] - stamps[i]) * e.period / 1e6;
-                    detectorTiming[fullLayer(l) ? 0u : 1u] += double(stamps[5] - stamps[4]) * e.period / 1e6;
+                        phases[i] += e.timestampMs(stamps[i], stamps[i + 1u]);
+                    detectorTiming[fullLayer(l) ? 0u : 1u] += e.timestampMs(stamps[4], stamps[5]);
                     uint32_t at = batch * depth + l;
                     if (at < attentionProfileGaps.size())
                         phases[0] -= attentionProfileGaps[at];
@@ -2098,7 +2154,7 @@ public:
                 replyTree->predecessor = cacheLeaf;
             uint64_t stamps[2];
             check(vkGetQueryPoolResults(e.device, rtTimestamps, 0, 2, 16, stamps, 8, VK_QUERY_RESULT_64_BIT), "read cache RT timing");
-            cacheRT = double(stamps[1] - stamps[0]) * e.period / 1e6;
+            cacheRT = e.timestampMs(stamps[0], stamps[1]);
             cacheGPU = gpu = time.gpu;
             cacheWall = wall = time.wall;
             submissions++;
@@ -2236,15 +2292,15 @@ public:
                     for (uint32_t l = 0; l < depth; l++)
                     {
                         for (uint32_t j = 0; j < 6; j++)
-                            parts[j] += double(times[b + l * 7 + j + 1] - times[b + l * 7 + j]) * e.period / 1e6;
-                        detectorTiming[fullLayer(l) ? 0u : 1u] += double(times[b + l * 7 + 5] - times[b + l * 7 + 4]) * e.period / 1e6;
+                            parts[j] += e.timestampMs(times[b + l * 7 + j], times[b + l * 7 + j + 1]);
+                        detectorTiming[fullLayer(l) ? 0u : 1u] += e.timestampMs(times[b + l * 7 + 4], times[b + l * 7 + 5]);
                         uint32_t at = i * depth + l;
                         if (at < attentionProfileGaps.size())
                             parts[0] -= attentionProfileGaps[at];
                     }
-                    parts[6] += double(times[b + depth * 7 + 3] - times[b + depth * 7]) * e.period / 1e6;
+                    parts[6] += e.timestampMs(times[b + depth * 7], times[b + depth * 7 + 3]);
                     for (uint32_t j = 0; j < 3; j++)
-                        parts[7 + j] += double(times[b + depth * 7 + j + 1] - times[b + depth * 7 + j]) * e.period / 1e6;
+                        parts[7 + j] += e.timestampMs(times[b + depth * 7 + j], times[b + depth * 7 + j + 1]);
                 }
             }
             if (!rtKinds.empty())
@@ -2252,13 +2308,13 @@ public:
                 std::vector<uint64_t> times(rtKinds.size() * 2u);
                 check(vkGetQueryPoolResults(e.device, rtTimestamps, 0, uint32_t(times.size()), times.size() * 8, times.data(), 8, VK_QUERY_RESULT_64_BIT), "read RT telemetry");
                 for (uint32_t i = 0; i < rtKinds.size(); i++)
-                    rtParts[rtKinds[i]] += double(times[i * 2u + 1u] - times[i * 2u]) * e.period / 1e6;
+                    rtParts[rtKinds[i]] += e.timestampMs(times[i * 2u], times[i * 2u + 1u]);
             }
             if (recoveryRecorded)
             {
                 uint64_t times[2];
                 check(vkGetQueryPoolResults(e.device, rtTimestamps, RT_RECOVERY_QUERY, 2u, 16, times, 8, VK_QUERY_RESULT_64_BIT), "read cached state recovery");
-                restoreGPU = double(times[1] - times[0]) * e.period / 1e6;
+                restoreGPU = e.timestampMs(times[0], times[1]);
             }
         }
         recordRT = false;
@@ -2394,7 +2450,7 @@ public:
         uint64_t stamps[4];
         check(vkGetQueryPoolResults(e.device, e.timestamps, 2 + depth * 7, 4, sizeof(stamps), stamps, 8, VK_QUERY_RESULT_64_BIT), "read word timings");
         std::vector<char> output;
-        append(output, std::vector<double>{time.gpu, time.wall, double(stamps[1] - stamps[0]) * e.period / 1e6, double(stamps[2] - stamps[1]) * e.period / 1e6, double(stamps[3] - stamps[2]) * e.period / 1e6});
+        append(output, std::vector<double>{time.gpu, time.wall, e.timestampMs(stamps[0], stamps[1]), e.timestampMs(stamps[1], stamps[2]), e.timestampMs(stamps[2], stamps[3])});
         output.insert(output.end(), static_cast<char *>(readback->map) + 32, static_cast<char *>(readback->map) + bytes);
         reply(output);
     }
@@ -2406,7 +2462,7 @@ public:
             if (!b->map)
                 deviceBytes += b->allocationSize;
         std::vector<char> output;
-        append(output, std::vector<uint64_t>{e.physicalAllocated, e.physicalDeviceAllocated, wordSceneBytes, words ? words->vertices->size : 0u, uint64_t(wordTiles) * wordBlocks, wordTile, featureTile, replyTree ? replyTree->sceneBytes : 0u, liveMarker.bytes + (sharedHistory ? sharedHistory->snapshotBytes() : 0u), parameters->size + matrices->size + basis->size, featureDown->size, deviceBytes, uint64_t(std::count_if(e.memoryPools.begin(), e.memoryPools.end(), [](const auto &p)
+        append(output, std::vector<uint64_t>{e.physicalAllocated, e.physicalDeviceAllocated, wordSceneBytes, words ? words->vertices->size : 0u, uint64_t(wordTiles) * wordBlocks, wordTile, featureTile, replyTree ? replyTree->sceneBytes : 0u, liveMarker.bytes + (sharedHistory ? sharedHistory->snapshotBytes() : 0u), parameters->size + matrixBytesTotal + basisBytesTotal, featureDown->size, deviceBytes, uint64_t(std::count_if(e.memoryPools.begin(), e.memoryPools.end(), [](const auto &p)
                                                                                                                                                                                                                                                                                                                                                                                                                        { return p.memory != VK_NULL_HANDLE; })),
                                              keyGeometry->size, decoded->size, propagation->size, audit->size, partialDown->size,
                                              e.uploadStaging ? e.uploadStaging->size : 0u, readback->size, history->sceneBytes(), history->count, uint64_t(history->tops.size()),
@@ -2486,7 +2542,7 @@ public:
             throw std::runtime_error("RT MLP transmission error " + std::to_string(error));
         std::vector<char> output(static_cast<char *>(readback->map), static_cast<char *>(readback->map) + bytes);
         if (!sparseRouting)
-            append(output, std::vector<double>{double(times[1] - times[0]) * e.period / 1e6, double(times[2] - times[1]) * e.period / 1e6, double(times[3] - times[2]) * e.period / 1e6});
+            append(output, std::vector<double>{e.timestampMs(times[0], times[1]), e.timestampMs(times[1], times[2]), e.timestampMs(times[2], times[3])});
         reply(output);
     }
 #include "resident_attention_runtime.inl"
