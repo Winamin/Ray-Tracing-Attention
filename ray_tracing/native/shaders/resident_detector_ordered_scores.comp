@@ -14,97 +14,143 @@
 // Active path scores remain in their persistent plane. Pass 2 supplies record
 // counts, fields 0..2 and weights. BLOCK remains 256 to match op 3.
 // Dispatch is dense or a GPU-produced miss queue, local size 128.
-layout(constant_id=1) const uint BLOCK=256u;
-layout(std430,binding=42) buffer OrderedDetectorCache {uint orderedDetectorCache[];};
-const uint Q_PER_KV=RT_QUERY_WIDTH/RT_GQA_WIDTH,MAX_DH=256u;
-const uint RECORD_WORDS=4u+BLOCK,DETECTOR_ERROR=65536u;
+layout(constant_id = 1) const uint BLOCK = 256u;
+layout(std430, binding = 42) buffer OrderedDetectorCache {
+    uint orderedDetectorCache[];
+};
+const uint Q_PER_KV = RT_QUERY_WIDTH / RT_GQA_WIDTH, MAX_DH = 256u;
+const uint RECORD_WORDS = 4u + BLOCK, DETECTOR_ERROR = 65536u;
 shared vec4 queryTile[MAX_DH];
 shared uint groupFailure;
 #include "resident_detector_key_common.glsl"
 
 #include "resident_detector_ordered_common.glsl"
 
-void main(){
-    if(stopped())return;
-    uint lane=gl_LocalInvocationID.x,c=gl_SubgroupInvocationID;
-    uint heads=headCount(),dh=headWidth(),historyBase=parameters[blockBase()+41u]*cfg.capacity;
-    if(cfg.rows!=1u||gl_WorkGroupSize.x!=128u||gl_SubgroupSize!=32u||
-       dh==0u||dh>MAX_DH||Q_PER_KV==0u||BLOCK!=256u){
-        if(lane==0u)atomicOr(control[3],DETECTOR_ERROR);return;
+void main() {
+    if (stopped())
+        return;
+    uint lane = gl_LocalInvocationID.x, c = gl_SubgroupInvocationID;
+    uint heads = headCount(), dh = headWidth(), historyBase = parameters[blockBase() + 41u] * cfg.capacity;
+    if (cfg.rows != 1u || gl_WorkGroupSize.x != 128u || gl_SubgroupSize != 32u || dh == 0u || dh > MAX_DH ||
+        Q_PER_KV == 0u || BLOCK != 256u) {
+        if (lane == 0u)
+            atomicOr(control[3], DETECTOR_ERROR);
+        return;
     }
-    uint count=hits[0],visible=min(absolute(0u)+1u,cfg.capacity);
-    uint kvHeads=(heads+Q_PER_KV-1u)/Q_PER_KV;
-    if(kvHeads==0u||count!=visible||count==0u){
-        if(lane==0u)atomicOr(control[3],DETECTOR_ERROR);return;
+    uint count = hits[0], visible = min(absolute(0u) + 1u, cfg.capacity);
+    uint kvHeads = (heads + Q_PER_KV - 1u) / Q_PER_KV;
+    if (kvHeads == 0u || count != visible || count == 0u) {
+        if (lane == 0u)
+            atomicOr(control[3], DETECTOR_ERROR);
+        return;
     }
-    bool persistent=pathTargetReady(0u);
-    bool sparse=persistent&&pathScoreWork[3u]!=0u;
-    uint job=gl_WorkGroupID.x+gl_WorkGroupID.y*65535u;
-    if(persistent&&job>=pathScoreWork[5u])return;
-    uint tile=job/kvHeads,kv=job%kvHeads;
-    uint first=tile*BLOCK;
-    if(!sparse&&first>=count)return;
-    uint queueFirst=tile*4u,missCount=sparse?pathScoreWork[4u]:0u;
-    uint n=sparse?min(4u,missCount-queueFirst):min(BLOCK,count-first);
-    uint time=absolute(0u);
-    if(lane==0u)groupFailure=0u;
+    bool persistent = pathTargetReady(0u);
+    bool sparse = persistent && pathScoreWork[3u] != 0u;
+    uint job = gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u;
+    if (persistent && job >= pathScoreWork[5u])
+        return;
+    uint tile = job / kvHeads, kv = job % kvHeads;
+    uint first = tile * BLOCK;
+    if (!sparse && first >= count)
+        return;
+    uint queueFirst = tile * 4u, missCount = sparse ? pathScoreWork[4u] : 0u;
+    uint n = sparse ? min(4u, missCount - queueFirst) : min(BLOCK, count - first);
+    uint time = absolute(0u);
+    if (lane == 0u)
+        groupFailure = 0u;
     barrier();
-    if(!sparse)for(uint j=lane;j<n;j+=128u){
-        uint slot=hits[first+j+1u],age=time-first-j;
-        uint expected=historyBase+age%cfg.capacity;
-        if(slot!=expected||slot>=uint(slots.length()))orderedFailure();
-        else if(slots[slot].x!=age)orderedFailure();
-    }
-    barrier();if(groupFailure!=0u)return;
-    for(uint offset=0u;offset<Q_PER_KV;offset+=4u){
-        uint firstHead=kv*Q_PER_KV+offset;
-        if(firstHead>=heads)break;
-        bvec4 enabled=bvec4(false);
-        for(uint h=0u;h<4u;h++)enabled[h]=firstHead+h<heads&&offset+h<Q_PER_KV;
-        uvec4 scorePlanes=uvec4(0u);
-        if(persistent)for(uint h=0u;h<4u;h++)if(enabled[h])
-            scorePlanes[h]=pathScorePlane(firstHead+h);
-        if(!persistent&&lane==0u)for(uint h=0u;h<4u;h++)if(enabled[h]){
-            if(!orderedRecordFits(tile,firstHead+h,heads))orderedFailure();
+    if (!sparse)
+        for (uint j = lane; j < n; j += 128u) {
+            uint slot = hits[first + j + 1u], age = time - first - j;
+            uint expected = historyBase + age % cfg.capacity;
+            if (slot != expected || slot >= uint(slots.length()))
+                orderedFailure();
+            else if (slots[slot].x != age)
+                orderedFailure();
         }
-        for(uint axis=lane;axis<dh;axis+=128u){
-            vec4 q=vec4(0.0);
-            for(uint h=0u;h<4u;h++)if(enabled[h]){
-                q[h]=queries[(firstHead+h)*dh+axis];
-                if(!orderedFinite(q[h]))orderedFailure();
-            }
-            queryTile[axis]=q;
-        }
-        barrier();if(groupFailure!=0u)return;
-        for(uint j=gl_SubgroupID;j<n;j+=4u){
-            uint position=sparse?pathMissIndex(queueFirst+j):first+j;
-            if(position>=count){orderedFailure();continue;}
-            uint slot=hits[position+1u];vec4 total=vec4(0.0),score=vec4(0.0);
-            if(dh==256u){
-                vec4 even,odd;detectorKeyOctet(slot,firstHead*dh,c,even,odd);
-                for(uint part=0u;part<4u;part++){
-                    if(!orderedFinite(even[part])||!orderedFinite(odd[part]))orderedFailure();
-                    uint axis=c+part*64u;
-                    for(uint h=0u;h<4u;h++)if(enabled[h]){
-                        total[h]+=queryTile[axis][h]*even[part];
-                        total[h]+=queryTile[axis+32u][h]*odd[part];
-                    }
+    barrier();
+    if (groupFailure != 0u)
+        return;
+    for (uint offset = 0u; offset < Q_PER_KV; offset += 4u) {
+        uint firstHead = kv * Q_PER_KV + offset;
+        if (firstHead >= heads)
+            break;
+        bvec4 enabled = bvec4(false);
+        for (uint h = 0u; h < 4u; h++)
+            enabled[h] = firstHead + h < heads && offset + h < Q_PER_KV;
+        uvec4 scorePlanes = uvec4(0u);
+        if (persistent)
+            for (uint h = 0u; h < 4u; h++)
+                if (enabled[h])
+                    scorePlanes[h] = pathScorePlane(firstHead + h);
+        if (!persistent && lane == 0u)
+            for (uint h = 0u; h < 4u; h++)
+                if (enabled[h]) {
+                    if (!orderedRecordFits(tile, firstHead + h, heads))
+                        orderedFailure();
                 }
-            }else for(uint axis=c;axis<dh;axis+=32u){
-                float k=pathCoordinate(slot,firstHead*dh+axis,false);
-                if(!orderedFinite(k))orderedFailure();
-                for(uint h=0u;h<4u;h++)if(enabled[h])total[h]+=queryTile[axis][h]*k;
-            }
-            total=subgroupAdd(total);
-            for(uint h=0u;h<4u;h++)if(enabled[h])score[h]=total[h]/sqrt(float(dh));
-            if(c==0u)for(uint h=0u;h<4u;h++)if(enabled[h]){
-                if(!orderedFinite(score[h]))orderedFailure();
-                if(persistent){
-                    if(orderedFinite(score[h])&&control[3]==0u)
-                        pathScoreCache[scorePlanes[h]+(slot-historyBase)]=floatBitsToUint(score[h]);
-                }else orderedDetectorCache[orderedRecord(tile,firstHead+h,heads)+4u+j]=floatBitsToUint(score[h]);
-            }
+        for (uint axis = lane; axis < dh; axis += 128u) {
+            vec4 q = vec4(0.0);
+            for (uint h = 0u; h < 4u; h++)
+                if (enabled[h]) {
+                    q[h] = queries[(firstHead + h) * dh + axis];
+                    if (!orderedFinite(q[h]))
+                        orderedFailure();
+                }
+            queryTile[axis] = q;
         }
-        barrier();if(groupFailure!=0u)return;
+        barrier();
+        if (groupFailure != 0u)
+            return;
+        for (uint j = gl_SubgroupID; j < n; j += 4u) {
+            uint position = sparse ? pathMissIndex(queueFirst + j) : first + j;
+            if (position >= count) {
+                orderedFailure();
+                continue;
+            }
+            uint slot = hits[position + 1u];
+            vec4 total = vec4(0.0), score = vec4(0.0);
+            if (dh == 256u) {
+                vec4 even, odd;
+                detectorKeyOctet(slot, firstHead * dh, c, even, odd);
+                for (uint part = 0u; part < 4u; part++) {
+                    if (!orderedFinite(even[part]) || !orderedFinite(odd[part]))
+                        orderedFailure();
+                    uint axis = c + part * 64u;
+                    for (uint h = 0u; h < 4u; h++)
+                        if (enabled[h]) {
+                            total[h] += queryTile[axis][h] * even[part];
+                            total[h] += queryTile[axis + 32u][h] * odd[part];
+                        }
+                }
+            } else
+                for (uint axis = c; axis < dh; axis += 32u) {
+                    float k = pathCoordinate(slot, firstHead * dh + axis, false);
+                    if (!orderedFinite(k))
+                        orderedFailure();
+                    for (uint h = 0u; h < 4u; h++)
+                        if (enabled[h])
+                            total[h] += queryTile[axis][h] * k;
+                }
+            total = subgroupAdd(total);
+            for (uint h = 0u; h < 4u; h++)
+                if (enabled[h])
+                    score[h] = total[h] / sqrt(float(dh));
+            if (c == 0u)
+                for (uint h = 0u; h < 4u; h++)
+                    if (enabled[h]) {
+                        if (!orderedFinite(score[h]))
+                            orderedFailure();
+                        if (persistent) {
+                            if (orderedFinite(score[h]) && control[3] == 0u)
+                                pathScoreCache[scorePlanes[h] + (slot - historyBase)] = floatBitsToUint(score[h]);
+                        } else
+                            orderedDetectorCache[orderedRecord(tile, firstHead + h, heads) + 4u + j] =
+                                floatBitsToUint(score[h]);
+                    }
+        }
+        barrier();
+        if (groupFailure != 0u)
+            return;
     }
 }

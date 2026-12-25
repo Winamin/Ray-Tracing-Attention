@@ -2,13 +2,19 @@
 #extension GL_GOOGLE_include_directive : require
 #include "resident_common.glsl"
 #include "resident_rt_function_key_data.glsl"
-layout(std430,set=0,binding=42) buffer GeometryHistoryScratch { uint geometryHistoryScratch[]; };
-layout(set=0,binding=46) uniform accelerationStructureEXT arithmeticAS;
-layout(std430,set=0,binding=47) buffer GeometryStatus { uint arithmeticStatus[]; };
-layout(std430,set=0,binding=48) buffer GeometryScores { float geometryScores[]; };
-layout(constant_id=1) const uint tokenRows=8u;
-uint rtLocalQueries=0u;
-uint localHistoryQueries=0u;
+layout(std430, set = 0, binding = 42) buffer GeometryHistoryScratch {
+    uint geometryHistoryScratch[];
+};
+layout(set = 0, binding = 46) uniform accelerationStructureEXT arithmeticAS;
+layout(std430, set = 0, binding = 47) buffer GeometryStatus {
+    uint arithmeticStatus[];
+};
+layout(std430, set = 0, binding = 48) buffer GeometryScores {
+    float geometryScores[];
+};
+layout(constant_id = 1) const uint tokenRows = 8u;
+uint rtLocalQueries = 0u;
+uint localHistoryQueries = 0u;
 #define RT_FUNCTION_LOCAL_COUNTER
 #if RT_RESIDENT_OPTIMIZED
 #define RT_FUNCTION_DISABLE_COUNTER
@@ -28,317 +34,430 @@ void geometryPublishCounters() {
 #if RT_RESIDENT_OPTIMIZED
     // Normal resident geometry no longer reports per-query telemetry. The
     // explicit geometry benchmark operations remain measurable.
-    if ((cfg.debug & 0x80000000u) == 0u && (operation < 9u || operation > 10u)) return;
+    if ((cfg.debug & 0x80000000u) == 0u && (operation < 9u || operation > 10u))
+        return;
 #endif
-    uint lane=gl_LocalInvocationID.x;
-    geometryQueries[lane]=rtLocalQueries;
-    historyQueries[lane]=localHistoryQueries;
+    uint lane = gl_LocalInvocationID.x;
+    geometryQueries[lane] = rtLocalQueries;
+    historyQueries[lane] = localHistoryQueries;
     barrier();
-    for(uint stride=64u;stride!=0u;stride>>=1u) {
-        if(lane<stride) {
-            geometryQueries[lane]+=geometryQueries[lane+stride];
-            historyQueries[lane]+=historyQueries[lane+stride];
+    for (uint stride = 64u; stride != 0u; stride >>= 1u) {
+        if (lane < stride) {
+            geometryQueries[lane] += geometryQueries[lane + stride];
+            historyQueries[lane] += historyQueries[lane + stride];
         }
         barrier();
     }
-    if(lane==0u) {
-        uint amount=geometryQueries[0];
-        if(amount!=0u&&atomicAdd(arithmeticStatus[1],amount)>0xffffffffu-amount)atomicAdd(arithmeticStatus[2],1u);
-        amount=historyQueries[0];
-        if(amount!=0u&&atomicAdd(arithmeticStatus[3],amount)>0xffffffffu-amount)atomicAdd(arithmeticStatus[4],1u);
+    if (lane == 0u) {
+        uint amount = geometryQueries[0];
+        if (amount != 0u && atomicAdd(arithmeticStatus[1], amount) > 0xffffffffu - amount)
+            atomicAdd(arithmeticStatus[2], 1u);
+        amount = historyQueries[0];
+        if (amount != 0u && atomicAdd(arithmeticStatus[3], amount) > 0xffffffffu - amount)
+            atomicAdd(arithmeticStatus[4], 1u);
     }
 }
 
 float geometryReduce(float value) {
-    uint lane=gl_LocalInvocationID.x;
-    geometryWork[lane]=value;barrier();
-    for(uint stride=64u;stride!=0u;stride>>=1u) {
-        if(lane<stride)geometryWork[lane]+=geometryWork[lane+stride];
+    uint lane = gl_LocalInvocationID.x;
+    geometryWork[lane] = value;
+    barrier();
+    for (uint stride = 64u; stride != 0u; stride >>= 1u) {
+        if (lane < stride)
+            geometryWork[lane] += geometryWork[lane + stride];
         barrier();
     }
     return geometryWork[0];
 }
 
 float geometryMaximum(float value) {
-    uint lane=gl_LocalInvocationID.x;
-    geometryWork[lane]=value;barrier();
-    for(uint stride=64u;stride!=0u;stride>>=1u) {
-        if(lane<stride)geometryWork[lane]=rtMaximum(geometryWork[lane],geometryWork[lane+stride]);
+    uint lane = gl_LocalInvocationID.x;
+    geometryWork[lane] = value;
+    barrier();
+    for (uint stride = 64u; stride != 0u; stride >>= 1u) {
+        if (lane < stride)
+            geometryWork[lane] = rtMaximum(geometryWork[lane], geometryWork[lane + stride]);
         barrier();
     }
     return geometryWork[0];
 }
 
 void geometryProjection() {
-    uint lane=gl_LocalInvocationID.x,channel=gl_WorkGroupID.x+gl_WorkGroupID.z*RT_FUNCTION_DISPATCH_STRIDE,firstRow=gl_WorkGroupID.y*tokenRows;
-    uint base=blockBase(),matrixIndex=operation==0u?3u:operation==1u?4u:cfg.index;
-    bool full=parameters[base+26u]==1u;
-    uint queryWidth=full?Q:RT_STATE_KEY_WIDTH,keyWidth=full?RT_GQA_WIDTH:RT_STATE_KEY_WIDTH;
-    uint currentWidth=full?Q:S,gateWidth=full?(RT_ATTENTION_GATE==1u?Q:0u):S,valueWidth=full?RT_GQA_WIDTH:S;
-    uint outputWidth=matrixIndex==5u?queryWidth+keyWidth+gateWidth+valueWidth:
-        matrixIndex==0u?queryWidth:matrixIndex==1u?keyWidth:matrixIndex==6u?gateWidth:
-        matrixIndex==8u?valueWidth:matrixIndex==3u?FEATURE_WIDTH:D;
-    if(channel>=outputWidth||firstRow>=cfg.rows)return;
-    uint rows=min(tokenRows,cfg.rows-firstRow);
-    if(matrixIndex==5u) {
-        if(channel<queryWidth)matrixIndex=0u;
-        else if(channel<queryWidth+keyWidth){matrixIndex=1u;channel-=queryWidth;}
-        else if(channel<queryWidth+keyWidth+gateWidth){matrixIndex=6u;channel-=queryWidth+keyWidth;}
-        else{matrixIndex=8u;channel-=queryWidth+keyWidth+gateWidth;}
+    uint lane = gl_LocalInvocationID.x, channel = gl_WorkGroupID.x + gl_WorkGroupID.z * RT_FUNCTION_DISPATCH_STRIDE,
+         firstRow = gl_WorkGroupID.y * tokenRows;
+    uint base = blockBase(), matrixIndex = operation == 0u ? 3u : operation == 1u ? 4u : cfg.index;
+    bool full = parameters[base + 26u] == 1u;
+    uint queryWidth = full ? Q : RT_STATE_KEY_WIDTH, keyWidth = full ? RT_GQA_WIDTH : RT_STATE_KEY_WIDTH;
+    uint currentWidth = full ? Q : S, gateWidth = full ? (RT_ATTENTION_GATE == 1u ? Q : 0u) : S,
+         valueWidth = full ? RT_GQA_WIDTH : S;
+    uint outputWidth = matrixIndex == 5u   ? queryWidth + keyWidth + gateWidth + valueWidth
+                       : matrixIndex == 0u ? queryWidth
+                       : matrixIndex == 1u ? keyWidth
+                       : matrixIndex == 6u ? gateWidth
+                       : matrixIndex == 8u ? valueWidth
+                       : matrixIndex == 3u ? FEATURE_WIDTH
+                                           : D;
+    if (channel >= outputWidth || firstRow >= cfg.rows)
+        return;
+    uint rows = min(tokenRows, cfg.rows - firstRow);
+    if (matrixIndex == 5u) {
+        if (channel < queryWidth)
+            matrixIndex = 0u;
+        else if (channel < queryWidth + keyWidth) {
+            matrixIndex = 1u;
+            channel -= queryWidth;
+        } else if (channel < queryWidth + keyWidth + gateWidth) {
+            matrixIndex = 6u;
+            channel -= queryWidth + keyWidth;
+        } else {
+            matrixIndex = 8u;
+            channel -= queryWidth + keyWidth + gateWidth;
+        }
     }
-    uint columns=matrixIndex==4u?FEATURE_WIDTH:matrixIndex==2u?currentWidth:D;
-    bool split=matrixIndex==3u,upPass=split&&cfg.mode!=0u;
-    uint offset=upPass?parameters[base+19u]:parameters[matrixIndex==8u?base+32u:base+9u+matrixIndex*2u];
-    uint format=upPass?parameters[base+20u]:parameters[matrixIndex==8u?base+33u:base+10u+matrixIndex*2u];
+    uint columns = matrixIndex == 4u ? FEATURE_WIDTH : matrixIndex == 2u ? currentWidth : D;
+    bool split = matrixIndex == 3u, upPass = split && cfg.mode != 0u;
+    uint offset =
+        upPass ? parameters[base + 19u] : parameters[matrixIndex == 8u ? base + 32u : base + 9u + matrixIndex * 2u];
+    uint format =
+        upPass ? parameters[base + 20u] : parameters[matrixIndex == 8u ? base + 33u : base + 10u + matrixIndex * 2u];
     float partial[tokenRows];
-    for(uint row=0u;row<tokenRows;row++)partial[row]=0.0;
-    for(uint axis=lane*2u;axis<columns;axis+=256u) {
-        vec2 pair=geometryWeightPair(0u,offset,format,channel,columns,axis);
-        RTPreparedPair coefficient=rtPreparePair(pair.x,pair.y);
-        for(uint row=0u;row<rows;row++) {
-            float first=matrixIndex==2u?detector[(firstRow+row)*A+axis]:matrixIndex==4u?feedForward[(firstRow+row)*W+axis]:normalized[(firstRow+row)*D+axis];
-            float second=matrixIndex==2u?detector[(firstRow+row)*A+axis+1u]:matrixIndex==4u?feedForward[(firstRow+row)*W+axis+1u]:normalized[(firstRow+row)*D+axis+1u];
-            partial[row]+=rtDotPair(first,second,coefficient);
+    for (uint row = 0u; row < tokenRows; row++)
+        partial[row] = 0.0;
+    for (uint axis = lane * 2u; axis < columns; axis += 256u) {
+        vec2 pair = geometryWeightPair(0u, offset, format, channel, columns, axis);
+        RTPreparedPair coefficient = rtPreparePair(pair.x, pair.y);
+        for (uint row = 0u; row < rows; row++) {
+            float first = matrixIndex == 2u   ? detector[(firstRow + row) * A + axis]
+                          : matrixIndex == 4u ? feedForward[(firstRow + row) * W + axis]
+                                              : normalized[(firstRow + row) * D + axis];
+            float second = matrixIndex == 2u   ? detector[(firstRow + row) * A + axis + 1u]
+                           : matrixIndex == 4u ? feedForward[(firstRow + row) * W + axis + 1u]
+                                               : normalized[(firstRow + row) * D + axis + 1u];
+            partial[row] += rtDotPair(first, second, coefficient);
         }
     }
-    for(uint row=0u;row<tokenRows;row++)if(row<rows)geometryWork[row*128u+lane]=partial[row];
+    for (uint row = 0u; row < tokenRows; row++)
+        if (row < rows)
+            geometryWork[row * 128u + lane] = partial[row];
     barrier();
-    for(uint stride=64u;stride!=0u;stride>>=1u) {
-        if(lane<stride)for(uint row=0u;row<tokenRows;row++)if(row<rows) {
-            uint at=row*128u+lane;
-            geometryWork[at]+=geometryWork[at+stride];
-        }
+    for (uint stride = 64u; stride != 0u; stride >>= 1u) {
+        if (lane < stride)
+            for (uint row = 0u; row < tokenRows; row++)
+                if (row < rows) {
+                    uint at = row * 128u + lane;
+                    geometryWork[at] += geometryWork[at + stride];
+                }
         barrier();
     }
-    if(lane==0u)for(uint local=0u;local<rows;local++) {
-        uint row=firstRow+local;
-        float signal=geometryWork[local*128u];
-        geometryStoreProjection(upPass ? 5u : matrixIndex, full, row, channel, signal, 1u);
-    }
+    if (lane == 0u)
+        for (uint local = 0u; local < rows; local++) {
+            uint row = firstRow + local;
+            float signal = geometryWork[local * 128u];
+            geometryStoreProjection(upPass ? 5u : matrixIndex, full, row, channel, signal, 1u);
+        }
 }
 
 uint geometryHistoryFirst(uint row) {
-    uint time=absolute(row);
-    return max(cfg.checkpoint,time>=cfg.capacity?time-cfg.capacity+1u:0u);
+    uint time = absolute(row);
+    return max(cfg.checkpoint, time >= cfg.capacity ? time - cfg.capacity + 1u : 0u);
 }
 
-const uint geometryMissingSlot=0xffffffffu;
+const uint geometryMissingSlot = 0xffffffffu;
 // Each query row stores hit slots and the earliest visible index of each class.
-uint geometryHistoryBase(uint localRow) { return localRow * (cfg.padding1 + cfg.capacity); }
-uint geometryClassFirst(uint base, uint id) { return base + cfg.padding1 + id; }
+uint geometryHistoryBase(uint localRow) {
+    return localRow * (cfg.padding1 + cfg.capacity);
+}
+uint geometryClassFirst(uint base, uint id) {
+    return base + cfg.padding1 + id;
+}
 uint geometryRepresentative(uint base, uint slot) {
     return geometryHistoryScratch[geometryClassFirst(base, geometryKeyClasses[geometrySlotClass(slot)])];
 }
 
 void geometryTraceHistory() {
-    uint row=gl_WorkGroupID.y+cfg.index,begin=gl_GlobalInvocationID.x*RT_HISTORY_MICRO_SEGMENT;
-    if(begin>=cfg.padding1)return;
-    uint base=geometryHistoryBase(gl_WorkGroupID.y),length=min(RT_HISTORY_MICRO_SEGMENT,cfg.padding1-begin);
-    uint first=geometryHistoryFirst(row)+begin,time=absolute(row);
-    if(first>time)return;
-    uint count=min(length,time-first+1u),seen=0u;
-    uint layerBase=parameters[blockBase()+41u]*cfg.capacity;
+    uint row = gl_WorkGroupID.y + cfg.index, begin = gl_GlobalInvocationID.x * RT_HISTORY_MICRO_SEGMENT;
+    if (begin >= cfg.padding1)
+        return;
+    uint base = geometryHistoryBase(gl_WorkGroupID.y), length = min(RT_HISTORY_MICRO_SEGMENT, cfg.padding1 - begin);
+    uint first = geometryHistoryFirst(row) + begin, time = absolute(row);
+    if (first > time)
+        return;
+    uint count = min(length, time - first + 1u), seen = 0u;
+    uint layerBase = parameters[blockBase() + 41u] * cfg.capacity;
 #if RT_RESIDENT_OPTIMIZED
-    for(uint local=0u;local<count;local++) {
-        uint age=first+local,slot=layerBase+age%cfg.capacity;
-        if(slots[slot].x!=age)continue;
-        uint id=geometryKeyClasses[geometrySlotClass(slot)];
-        if(id>=cfg.capacity)continue;
-        geometryHistoryScratch[base+begin+local]=slot;
-        atomicMin(geometryHistoryScratch[geometryClassFirst(base,id)],begin+local);
-        seen|=1u<<local;
+    for (uint local = 0u; local < count; local++) {
+        uint age = first + local, slot = layerBase + age % cfg.capacity;
+        if (slots[slot].x != age)
+            continue;
+        uint id = geometryKeyClasses[geometrySlotClass(slot)];
+        if (id >= cfg.capacity)
+            continue;
+        geometryHistoryScratch[base + begin + local] = slot;
+        atomicMin(geometryHistoryScratch[geometryClassFirst(base, id)], begin + local);
+        seen |= 1u << local;
     }
 #else
     rayQueryEXT historyRay;
     localHistoryQueries++;
-    rayQueryInitializeEXT(historyRay,historyAS[0],gl_RayFlagsNoOpaqueEXT|gl_RayFlagsCullBackFacingTrianglesEXT,1u,
-        vec3(0.125,0.25,-0.5*RT_HISTORY_PLANE_STEP),0.00001,vec3(0.0,0.0,1.0),RT_HISTORY_PLANE_STEP*float(count));
-    while(rayQueryProceedEXT(historyRay)) {
-        if(rayQueryGetIntersectionTypeEXT(historyRay,false)!=gl_RayQueryCandidateIntersectionTriangleEXT)continue;
-        uint offset=rayQueryGetIntersectionPrimitiveIndexEXT(historyRay,false)/RT_HISTORY_PLANE_TRIANGLES;
-        if(offset>=count){atomicOr(arithmeticStatus[0],32u);continue;}
-        uint local=count-1u-offset,age=first+local,slot=layerBase+age%cfg.capacity;
-        if(slots[slot].x!=age)continue;
-        uint id=geometryKeyClasses[geometrySlotClass(slot)];
-        if(id>=cfg.capacity)continue;
-        geometryHistoryScratch[base+begin+local]=slot;
-        atomicMin(geometryHistoryScratch[geometryClassFirst(base,id)],begin+local);
-        seen|=1u<<local;
+    rayQueryInitializeEXT(historyRay, historyAS[0], gl_RayFlagsNoOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, 1u,
+                          vec3(0.125, 0.25, -0.5 * RT_HISTORY_PLANE_STEP), 0.00001, vec3(0.0, 0.0, 1.0),
+                          RT_HISTORY_PLANE_STEP * float(count));
+    while (rayQueryProceedEXT(historyRay)) {
+        if (rayQueryGetIntersectionTypeEXT(historyRay, false) != gl_RayQueryCandidateIntersectionTriangleEXT)
+            continue;
+        uint offset = rayQueryGetIntersectionPrimitiveIndexEXT(historyRay, false) / RT_HISTORY_PLANE_TRIANGLES;
+        if (offset >= count) {
+            atomicOr(arithmeticStatus[0], 32u);
+            continue;
+        }
+        uint local = count - 1u - offset, age = first + local, slot = layerBase + age % cfg.capacity;
+        if (slots[slot].x != age)
+            continue;
+        uint id = geometryKeyClasses[geometrySlotClass(slot)];
+        if (id >= cfg.capacity)
+            continue;
+        geometryHistoryScratch[base + begin + local] = slot;
+        atomicMin(geometryHistoryScratch[geometryClassFirst(base, id)], begin + local);
+        seen |= 1u << local;
     }
 #endif
-    if(seen!=(1u<<count)-1u)atomicOr(arithmeticStatus[0],32u);
+    if (seen != (1u << count) - 1u)
+        atomicOr(arithmeticStatus[0], 32u);
 }
 
 void geometryScore() {
-    uint lane=gl_LocalInvocationID.x,head=gl_WorkGroupID.y%RT_ATTENTION_HEADS;
-    uint localRow=gl_WorkGroupID.y/RT_ATTENTION_HEADS,row=localRow+cfg.index;
-    uint begin=(gl_WorkGroupID.x+gl_WorkGroupID.z*RT_FUNCTION_DISPATCH_STRIDE)*RT_FUNCTION_SCORE_SEGMENT;
-    uint first=geometryHistoryFirst(row)+begin,time=absolute(row);
-    if(first>time)return;
-    uint count=min(RT_FUNCTION_SCORE_SEGMENT,time-first+1u),base=geometryHistoryBase(localRow);
-    if(lane==0u) {
-        scoreRepresentatives=0u;
-        for(uint i=0u;i<count;i++) {
-            uint index=begin+i,slot=geometryHistoryScratch[base+index];
-            scoreSlots[i]=slot;
-            if(slot!=geometryMissingSlot&&geometryRepresentative(base,slot)==index)
-                scoreRepresentatives|=1u<<i;
+    uint lane = gl_LocalInvocationID.x, head = gl_WorkGroupID.y % RT_ATTENTION_HEADS;
+    uint localRow = gl_WorkGroupID.y / RT_ATTENTION_HEADS, row = localRow + cfg.index;
+    uint begin = (gl_WorkGroupID.x + gl_WorkGroupID.z * RT_FUNCTION_DISPATCH_STRIDE) * RT_FUNCTION_SCORE_SEGMENT;
+    uint first = geometryHistoryFirst(row) + begin, time = absolute(row);
+    if (first > time)
+        return;
+    uint count = min(RT_FUNCTION_SCORE_SEGMENT, time - first + 1u), base = geometryHistoryBase(localRow);
+    if (lane == 0u) {
+        scoreRepresentatives = 0u;
+        for (uint i = 0u; i < count; i++) {
+            uint index = begin + i, slot = geometryHistoryScratch[base + index];
+            scoreSlots[i] = slot;
+            if (slot != geometryMissingSlot && geometryRepresentative(base, slot) == index)
+                scoreRepresentatives |= 1u << i;
         }
     }
     barrier();
-    uint representatives=scoreRepresentatives;
-    if(representatives==0u)return;
-    for(uint i=0u;i<count;i++)geometryWork[i*128u+lane]=0.0;
-    for(uint axis=lane*2u;axis<RT_ATTENTION_HEAD_DIM;axis+=256u) {
-        uint channel=head*RT_ATTENTION_HEAD_DIM+axis;
-        RTPreparedPair beam=rtPreparePair(queries[row*A+channel],queries[row*A+channel+1u]);
-        for(uint remaining=representatives;remaining!=0u;remaining&=remaining-1u) {
-            uint i=uint(findLSB(remaining)),slot=scoreSlots[i];
-            float key0=geometryHistory(slot,channel,false),key1=geometryHistory(slot,channel+1u,false);
-            geometryWork[i*128u+lane]+=rtDotPair(key0,key1,beam);
+    uint representatives = scoreRepresentatives;
+    if (representatives == 0u)
+        return;
+    for (uint i = 0u; i < count; i++)
+        geometryWork[i * 128u + lane] = 0.0;
+    for (uint axis = lane * 2u; axis < RT_ATTENTION_HEAD_DIM; axis += 256u) {
+        uint channel = head * RT_ATTENTION_HEAD_DIM + axis;
+        RTPreparedPair beam = rtPreparePair(queries[row * A + channel], queries[row * A + channel + 1u]);
+        for (uint remaining = representatives; remaining != 0u; remaining &= remaining - 1u) {
+            uint i = uint(findLSB(remaining)), slot = scoreSlots[i];
+            float key0 = geometryHistory(slot, channel, false), key1 = geometryHistory(slot, channel + 1u, false);
+            geometryWork[i * 128u + lane] += rtDotPair(key0, key1, beam);
         }
     }
     barrier();
-    for(uint stride=64u;stride!=0u;stride>>=1u) {
-        if(lane<stride)for(uint token=0u;token<count;token++) {
-            uint at=token*128u+lane;
-            geometryWork[at]+=geometryWork[at+stride];
-        }
+    for (uint stride = 64u; stride != 0u; stride >>= 1u) {
+        if (lane < stride)
+            for (uint token = 0u; token < count; token++) {
+                uint at = token * 128u + lane;
+                geometryWork[at] += geometryWork[at + stride];
+            }
         barrier();
     }
-    if(lane<count&&(representatives&(1u<<lane))!=0u) {
-        uint at=(localRow*RT_ATTENTION_HEADS+head)*cfg.padding1+begin+lane;
-        geometryScores[at]=rtMultiply(geometryWork[lane*128u],float(RT_ATTENTION_INVERSE_SCALE));
+    if (lane < count && (representatives & (1u << lane)) != 0u) {
+        uint at = (localRow * RT_ATTENTION_HEADS + head) * cfg.padding1 + begin + lane;
+        geometryScores[at] = rtMultiply(geometryWork[lane * 128u], float(RT_ATTENTION_INVERSE_SCALE));
     }
 }
 
 void geometryAttention() {
-    uint lane=gl_LocalInvocationID.x,head=gl_WorkGroupID.x,localRow=gl_WorkGroupID.y,row=localRow+cfg.index;
-    uint first=geometryHistoryFirst(row),count=absolute(row)-first+1u;
-    uint base=(localRow*RT_ATTENTION_HEADS+head)*cfg.padding1;
-    uint historyBase=geometryHistoryBase(localRow);
-    float maximum=uintBitsToFloat(0xff800000u);
-    for(uint index=lane;index<count;index+=128u) {
-        uint slot=geometryHistoryScratch[historyBase+index];
-        uint representative=slot==geometryMissingSlot ? geometryMissingSlot : geometryRepresentative(historyBase,slot);
-        float score=representative!=geometryMissingSlot ? geometryScores[base+representative] : uintBitsToFloat(0xff800000u);
-        if(representative!=index)geometryScores[base+index]=score;
-        maximum=rtMaximum(maximum,score);
+    uint lane = gl_LocalInvocationID.x, head = gl_WorkGroupID.x, localRow = gl_WorkGroupID.y,
+         row = localRow + cfg.index;
+    uint first = geometryHistoryFirst(row), count = absolute(row) - first + 1u;
+    uint base = (localRow * RT_ATTENTION_HEADS + head) * cfg.padding1;
+    uint historyBase = geometryHistoryBase(localRow);
+    float maximum = uintBitsToFloat(0xff800000u);
+    for (uint index = lane; index < count; index += 128u) {
+        uint slot = geometryHistoryScratch[historyBase + index];
+        uint representative =
+            slot == geometryMissingSlot ? geometryMissingSlot : geometryRepresentative(historyBase, slot);
+        float score = representative != geometryMissingSlot ? geometryScores[base + representative]
+                                                            : uintBitsToFloat(0xff800000u);
+        if (representative != index)
+            geometryScores[base + index] = score;
+        maximum = rtMaximum(maximum, score);
     }
     memoryBarrierBuffer();
-    maximum=geometryMaximum(maximum);
-    float partial=0.0;
-    for(uint index=lane;index<count;index+=128u) {
-        float energy=rtExp(rtSubtract(geometryScores[base+index],maximum));
-        geometryScores[base+index]=energy;partial+=energy;
+    maximum = geometryMaximum(maximum);
+    float partial = 0.0;
+    for (uint index = lane; index < count; index += 128u) {
+        float energy = rtExp(rtSubtract(geometryScores[base + index], maximum));
+        geometryScores[base + index] = energy;
+        partial += energy;
     }
-    memoryBarrierBuffer();barrier();
-    float denominator=geometryReduce(partial);
-    for(uint index=lane;index<count;index+=128u)geometryScores[base+index]=rtDivide(geometryScores[base+index],denominator);
-    for(uint index=count+lane;index<cfg.padding1;index+=128u)geometryScores[base+index]=0.0;
-    memoryBarrierBuffer();barrier();
-    float low=0.0,high=0.0;
-    for(uint index=0u;index<count;index++) {
-        if(lane==0u)geometryBeam=rtPrepareMultiplier(geometryScores[base+index]);
+    memoryBarrierBuffer();
+    barrier();
+    float denominator = geometryReduce(partial);
+    for (uint index = lane; index < count; index += 128u)
+        geometryScores[base + index] = rtDivide(geometryScores[base + index], denominator);
+    for (uint index = count + lane; index < cfg.padding1; index += 128u)
+        geometryScores[base + index] = 0.0;
+    memoryBarrierBuffer();
+    barrier();
+    float low = 0.0, high = 0.0;
+    for (uint index = 0u; index < count; index++) {
+        if (lane == 0u)
+            geometryBeam = rtPrepareMultiplier(geometryScores[base + index]);
         barrier();
-        uint global=parameters[blockBase()+41u]*cfg.capacity+(first+index)%cfg.capacity;
-        if(lane<RT_ATTENTION_HEAD_DIM)low+=rtMultiplyPrepared(geometryHistory(global,head*RT_ATTENTION_HEAD_DIM+lane,true),geometryBeam);
-        if(lane+128u<RT_ATTENTION_HEAD_DIM)high+=rtMultiplyPrepared(geometryHistory(global,head*RT_ATTENTION_HEAD_DIM+lane+128u,true),geometryBeam);
+        uint global = parameters[blockBase() + 41u] * cfg.capacity + (first + index) % cfg.capacity;
+        if (lane < RT_ATTENTION_HEAD_DIM)
+            low += rtMultiplyPrepared(geometryHistory(global, head * RT_ATTENTION_HEAD_DIM + lane, true), geometryBeam);
+        if (lane + 128u < RT_ATTENTION_HEAD_DIM)
+            high += rtMultiplyPrepared(geometryHistory(global, head * RT_ATTENTION_HEAD_DIM + lane + 128u, true),
+                                       geometryBeam);
         barrier();
     }
-    if(lane<RT_ATTENTION_HEAD_DIM) {
-        uint channel=head*RT_ATTENTION_HEAD_DIM+lane;
-        if(RT_ATTENTION_GATE==1)low=rtMultiply(low,rtSigmoid(feedForward[row*W+channel]));
-        detector[row*A+channel]=low;
+    if (lane < RT_ATTENTION_HEAD_DIM) {
+        uint channel = head * RT_ATTENTION_HEAD_DIM + lane;
+        if (RT_ATTENTION_GATE == 1)
+            low = rtMultiply(low, rtSigmoid(feedForward[row * W + channel]));
+        detector[row * A + channel] = low;
     }
-    if(lane+128u<RT_ATTENTION_HEAD_DIM) {
-        uint channel=head*RT_ATTENTION_HEAD_DIM+lane+128u;
-        if(RT_ATTENTION_GATE==1)high=rtMultiply(high,rtSigmoid(feedForward[row*W+channel]));
-        detector[row*A+channel]=high;
+    if (lane + 128u < RT_ATTENTION_HEAD_DIM) {
+        uint channel = head * RT_ATTENTION_HEAD_DIM + lane + 128u;
+        if (RT_ATTENTION_GATE == 1)
+            high = rtMultiply(high, rtSigmoid(feedForward[row * W + channel]));
+        detector[row * A + channel] = high;
     }
-    if(lane==0u) {
-        uint at=(row*max(H,uint(RT_ATTENTION_HEADS))+head)*2u;
-        physical[at]=rtAdd(maximum,20.0);physical[at+1u]=denominator;
+    if (lane == 0u) {
+        uint at = (row * max(H, uint(RT_ATTENTION_HEADS)) + head) * 2u;
+        physical[at] = rtAdd(maximum, 20.0);
+        physical[at + 1u] = denominator;
     }
 }
 
 void geometryWord() {
-    uint lane=gl_LocalInvocationID.x,word=gl_WorkGroupID.x+gl_WorkGroupID.y*RT_FUNCTION_DISPATCH_STRIDE;
-    if(word>=V)return;
-    float partial=0.0;
-    for(uint axis=lane*2u;axis<D;axis+=256u) {
+    uint lane = gl_LocalInvocationID.x, word = gl_WorkGroupID.x + gl_WorkGroupID.y * RT_FUNCTION_DISPATCH_STRIDE;
+    if (word >= V)
+        return;
+    float partial = 0.0;
+    for (uint axis = lane * 2u; axis < D; axis += 256u) {
 #if !RT_RESIDENT_OPTIMIZED
-        if(!wordBlockHit(word,axis/256u))atomicOr(arithmeticStatus[0],64u);
+        if (!wordBlockHit(word, axis / 256u))
+            atomicOr(arithmeticStatus[0], 64u);
 #endif
-        vec2 pair=geometryWeightPair(1u,parameters[16u],parameters[15u],word,D,axis);
-        RTPreparedPair weight=rtPreparePair(pair.x,pair.y);
-        partial+=rtDotPair(state[(cfg.rows-1u)*D+axis],state[(cfg.rows-1u)*D+axis+1u],weight);
+        vec2 pair = geometryWeightPair(1u, parameters[16u], parameters[15u], word, D, axis);
+        RTPreparedPair weight = rtPreparePair(pair.x, pair.y);
+        partial += rtDotPair(state[(cfg.rows - 1u) * D + axis], state[(cfg.rows - 1u) * D + axis + 1u], weight);
     }
-    float score=geometryReduce(partial);
-    if(lane==0u)wordResult[8192u+word]=floatBitsToUint(score);
+    float score = geometryReduce(partial);
+    if (lane == 0u)
+        wordResult[8192u + word] = floatBitsToUint(score);
 }
 
-void geometryChoose(inout float value,inout uint token,float candidate,uint identity) {
-    uint a=floatBitsToUint(value),b=floatBitsToUint(candidate);
-    if(a==b||((a|b)&RT_MAGNITUDE)==0u){if(identity<token){value=candidate;token=identity;}return;}
-    if(rtMaximumChoice(value,candidate)==1u){value=candidate;token=identity;}
+void geometryChoose(inout float value, inout uint token, float candidate, uint identity) {
+    uint a = floatBitsToUint(value), b = floatBitsToUint(candidate);
+    if (a == b || ((a | b) & RT_MAGNITUDE) == 0u) {
+        if (identity < token) {
+            value = candidate;
+            token = identity;
+        }
+        return;
+    }
+    if (rtMaximumChoice(value, candidate) == 1u) {
+        value = candidate;
+        token = identity;
+    }
 }
 
 void geometryWordMaximum() {
-    uint lane=gl_LocalInvocationID.x;
-    float value=uintBitsToFloat(0xff800000u);uint token=0xffffffffu;
-    if(operation==6u) {
-        for(uint word=gl_WorkGroupID.x*128u+lane;word<V;word+=16384u)
-            geometryChoose(value,token,uintBitsToFloat(wordResult[8192u+word]),word);
-    } else {value=uintBitsToFloat(wordResult[2048u+lane]);token=wordResult[2176u+lane];}
-    geometryWork[lane]=value;geometryIds[lane]=token;barrier();
-    for(uint stride=64u;stride!=0u;stride>>=1u) {
-        if(lane<stride) {
-            value=geometryWork[lane];token=geometryIds[lane];
-            geometryChoose(value,token,geometryWork[lane+stride],geometryIds[lane+stride]);
-            geometryWork[lane]=value;geometryIds[lane]=token;
+    uint lane = gl_LocalInvocationID.x;
+    float value = uintBitsToFloat(0xff800000u);
+    uint token = 0xffffffffu;
+    if (operation == 6u) {
+        for (uint word = gl_WorkGroupID.x * 128u + lane; word < V; word += 16384u)
+            geometryChoose(value, token, uintBitsToFloat(wordResult[8192u + word]), word);
+    } else {
+        value = uintBitsToFloat(wordResult[2048u + lane]);
+        token = wordResult[2176u + lane];
+    }
+    geometryWork[lane] = value;
+    geometryIds[lane] = token;
+    barrier();
+    for (uint stride = 64u; stride != 0u; stride >>= 1u) {
+        if (lane < stride) {
+            value = geometryWork[lane];
+            token = geometryIds[lane];
+            geometryChoose(value, token, geometryWork[lane + stride], geometryIds[lane + stride]);
+            geometryWork[lane] = value;
+            geometryIds[lane] = token;
         }
         barrier();
     }
-    if(lane==0u) {
-        value=geometryWork[0];token=geometryIds[0];
-        if(operation==6u){wordResult[2048u+gl_WorkGroupID.x]=floatBitsToUint(value);wordResult[2176u+gl_WorkGroupID.x]=token;}
-        else {
-            wordResult[0]=token;wordResult[1]=floatBitsToUint(rtAdd(value,20.0));wordResult[2]=floatBitsToUint(1.0);wordResult[3]=floatBitsToUint(1.0);
-            control[0]=token;
-            if(cfg.mode==1u){wordResult[528u+control[1]]=token;control[1]++;if(token==control[4]||token==control[5])control[2]=0u;}
+    if (lane == 0u) {
+        value = geometryWork[0];
+        token = geometryIds[0];
+        if (operation == 6u) {
+            wordResult[2048u + gl_WorkGroupID.x] = floatBitsToUint(value);
+            wordResult[2176u + gl_WorkGroupID.x] = token;
+        } else {
+            wordResult[0] = token;
+            wordResult[1] = floatBitsToUint(rtAdd(value, 20.0));
+            wordResult[2] = floatBitsToUint(1.0);
+            wordResult[3] = floatBitsToUint(1.0);
+            control[0] = token;
+            if (cfg.mode == 1u) {
+                wordResult[528u + control[1]] = token;
+                control[1]++;
+                if (token == control[4] || token == control[5])
+                    control[2] = 0u;
+            }
         }
     }
 }
 
 void geometryBench() {
     uint id = cfg.checkpoint + gl_GlobalInvocationID.x;
-    if (id >= cfg.index) return;
+    if (id >= cfg.index)
+        return;
     uint repeats = operation == 9u ? 1u : 256u;
     float direction = (cfg.debug & 2u) != 0u ? -1.0 : 1.0;
     for (uint i = 0u; i < repeats; ++i) {
         float x = 0.5 + float((id + i) & 255u) / 512.0;
         rayQueryEXT query;
         rtLocalQueries++;
-        rayQueryInitializeEXT(query, arithmeticAS, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 1u << RT_PRODUCT_FIELD,
-                              vec3(x, 0.5, -x), 0.0, vec3(0.0, 0.0, direction * RT_PRODUCT_LEG), 1.0);
-        while (rayQueryProceedEXT(query)) {}
+        rayQueryInitializeEXT(query, arithmeticAS, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                              1u << RT_PRODUCT_FIELD, vec3(x, 0.5, -x), 0.0, vec3(0.0, 0.0, direction * RT_PRODUCT_LEG),
+                              1.0);
+        while (rayQueryProceedEXT(query)) {
+        }
         if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
             localHistoryQueries++;
     }
 }
 
 void main() {
-    if(stopped()&&operation!=8u)return;
-    if(operation==0u||operation==1u||operation==4u)geometryProjection();
-    else if(operation==2u)geometryScore();
-    else if(operation==3u)geometryAttention();
-    else if(operation==5u)geometryWord();
-    else if(operation==6u||operation==7u)geometryWordMaximum();
-    else if(operation==9u||operation==10u)geometryBench();
-    else if(operation==11u)geometryTraceHistory();
+    if (stopped() && operation != 8u)
+        return;
+    if (operation == 0u || operation == 1u || operation == 4u)
+        geometryProjection();
+    else if (operation == 2u)
+        geometryScore();
+    else if (operation == 3u)
+        geometryAttention();
+    else if (operation == 5u)
+        geometryWord();
+    else if (operation == 6u || operation == 7u)
+        geometryWordMaximum();
+    else if (operation == 9u || operation == 10u)
+        geometryBench();
+    else if (operation == 11u)
+        geometryTraceHistory();
     geometryPublishCounters();
-    if(operation==8u&&gl_LocalInvocationID.x==0u) {
-        if(arithmeticStatus[0]!=0u)atomicOr(control[3],8192u|arithmeticStatus[0]);
+    if (operation == 8u && gl_LocalInvocationID.x == 0u) {
+        if (arithmeticStatus[0] != 0u)
+            atomicOr(control[3], 8192u | arithmeticStatus[0]);
     }
 }

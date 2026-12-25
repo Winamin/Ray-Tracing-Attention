@@ -3,18 +3,36 @@
 #include "resident_common.glsl"
 #include "resident_rt_function_key_data.glsl"
 
-layout(std430,binding=47) buffer GeometryStatus { uint arithmeticStatus[]; };
-layout(binding=50) uniform accelerationStructureEXT keyDirectoryAS;
-layout(binding=51) uniform accelerationStructureEXT keyBatchAS;
-layout(std430,binding=52) buffer KeyDirectoryVertices { float directoryVertices[]; };
-layout(std430,binding=53) buffer KeyBatchVertices { float batchVertices[]; };
-layout(std430,binding=54) buffer KeyBatchWork { uvec4 batchWork[]; };
+layout(std430, binding = 47) buffer GeometryStatus {
+    uint arithmeticStatus[];
+};
+layout(binding = 50) uniform accelerationStructureEXT keyDirectoryAS;
+layout(binding = 51) uniform accelerationStructureEXT keyBatchAS;
+layout(std430, binding = 52) buffer KeyDirectoryVertices {
+    float directoryVertices[];
+};
+layout(std430, binding = 53) buffer KeyBatchVertices {
+    float batchVertices[];
+};
+layout(std430, binding = 54) buffer KeyBatchWork {
+    uvec4 batchWork[];
+};
 
-uint references(uint id) { return 1u + cfg.capacity + id; }
-uint freeKey(uint index) { return 1u + 2u * cfg.capacity + index; }
-uint savedKey(uint id) { return 1u + 3u * cfg.capacity + id * (2u * geometryKeyPairs); }
-uint packet(uint row) { return keySlot(row) * (HISTORY_RECORD_BYTES / 8u); }
-uint pendingKey(uint index) { return savedKey(cfg.capacity) + 2u * index; }
+uint references(uint id) {
+    return 1u + cfg.capacity + id;
+}
+uint freeKey(uint index) {
+    return 1u + 2u * cfg.capacity + index;
+}
+uint savedKey(uint id) {
+    return 1u + 3u * cfg.capacity + id * (2u * geometryKeyPairs);
+}
+uint packet(uint row) {
+    return keySlot(row) * (HISTORY_RECORD_BYTES / 8u);
+}
+uint pendingKey(uint index) {
+    return savedKey(cfg.capacity) + 2u * index;
+}
 
 void writePendingKey(uint id, uint hash) {
     uint address = pendingKey(cfg.padding0);
@@ -22,21 +40,25 @@ void writePendingKey(uint id, uint hash) {
     geometryKeyClasses[address + 1u] = hash;
 }
 
-vec2 keyPoint(uint hash) { return 4.0 * vec2(hash & 65535u, hash >> 16u); }
+vec2 keyPoint(uint hash) {
+    return 4.0 * vec2(hash & 65535u, hash >> 16u);
+}
 
 void writeTriangle(bool directory, uint index, uint hash, float depth, bool activeKey) {
     vec2 point = keyPoint(hash);
     float x = activeKey ? point.x : uintBitsToFloat(0x7fc00000u);
-    float vertices[9] = float[9](x - 0.5, point.y - 0.5, depth,
-                                x, point.y + 0.5, depth, x + 0.5, point.y - 0.5, depth);
+    float vertices[9] = float[9](x - 0.5, point.y - 0.5, depth, x, point.y + 0.5, depth, x + 0.5, point.y - 0.5, depth);
     for (uint i = 0u; i < 9u; i++) {
-        if (directory) directoryVertices[index * 9u + i] = vertices[i];
-        else batchVertices[index * 9u + i] = vertices[i];
+        if (directory)
+            directoryVertices[index * 9u + i] = vertices[i];
+        else
+            batchVertices[index * 9u + i] = vertices[i];
     }
 }
 
 void resetKeys(uint id) {
-    if (id == 0u) geometryKeyClasses[0] = cfg.capacity;
+    if (id == 0u)
+        geometryKeyClasses[0] = cfg.capacity;
     geometryKeyClasses[geometrySlotClass(id)] = missingGeometryKey;
     geometryKeyClasses[references(id)] = 0u;
     geometryKeyClasses[freeKey(id)] = cfg.capacity - 1u - id;
@@ -68,13 +90,15 @@ void releaseSlot(uint row) {
 
 bool sameKey(uint start, uint candidate, bool directory) {
     // The BVH can still contain a released ID until the next merge.
-    if (directory && geometryKeyClasses[references(candidate)] == 0u) return false;
+    if (directory && geometryKeyClasses[references(candidate)] == 0u)
+        return false;
     uint other = directory ? savedKey(candidate) : packet(candidate);
     for (uint i = 0u; i < geometryKeyPairs; i++) {
         uvec2 pair = keyGeometry[start + i];
         uvec2 check = directory ? uvec2(geometryKeyClasses[other + 2u * i], geometryKeyClasses[other + 2u * i + 1u])
                                 : keyGeometry[other + i];
-        if (any(notEqual(pair, check))) return false;
+        if (any(notEqual(pair, check)))
+            return false;
     }
     return true;
 }
@@ -83,21 +107,23 @@ uint traceKey(uint row, uint hash, bool directory) {
     vec3 origin = vec3(keyPoint(hash), -2.0), direction = vec3(0.0, 0.0, 1.0);
     rayQueryEXT ray;
     if (directory) {
-        rayQueryInitializeEXT(ray, keyDirectoryAS, gl_RayFlagsNoOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                              255u, origin, 0.01, direction, 4.0);
+        rayQueryInitializeEXT(ray, keyDirectoryAS, gl_RayFlagsNoOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 255u,
+                              origin, 0.01, direction, 4.0);
     } else {
         // A +Z ray ends before this row. Its closest verified hit is the first equal K in the batch.
-        rayQueryInitializeEXT(ray, keyBatchAS, gl_RayFlagsNoOpaqueEXT,
-                              255u, origin, 0.01, direction, 4.0 * float(row));
+        rayQueryInitializeEXT(ray, keyBatchAS, gl_RayFlagsNoOpaqueEXT, 255u, origin, 0.01, direction, 4.0 * float(row));
     }
     uint start = packet(row);
     while (rayQueryProceedEXT(ray)) {
-        if (rayQueryGetIntersectionTypeEXT(ray, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        if (rayQueryGetIntersectionTypeEXT(ray, false) != gl_RayQueryCandidateIntersectionTriangleEXT)
+            continue;
         uint candidate = rayQueryGetIntersectionPrimitiveIndexEXT(ray, false);
-        if (sameKey(start, candidate, directory)) rayQueryConfirmIntersectionEXT(ray);
+        if (sameKey(start, candidate, directory))
+            rayQueryConfirmIntersectionEXT(ray);
     }
     return rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionTriangleEXT
-        ? rayQueryGetIntersectionPrimitiveIndexEXT(ray, true) : missingGeometryKey;
+               ? rayQueryGetIntersectionPrimitiveIndexEXT(ray, true)
+               : missingGeometryKey;
 }
 
 void lookupDirectory(uint row) {
@@ -121,7 +147,8 @@ void lookupDirectory(uint row) {
 
 void assignClass(uint row) {
     uvec4 item = batchWork[row];
-    if (item.w == 0u || item.y != missingGeometryKey) return;
+    if (item.w == 0u || item.y != missingGeometryKey)
+        return;
     uint earlier = row == 0u ? missingGeometryKey : traceKey(row, item.x, false);
     if (earlier != missingGeometryKey) {
         batchWork[row].z = earlier;
@@ -140,12 +167,14 @@ void assignClass(uint row) {
     }
     writeTriangle(true, id, item.x, 0.0, true);
     batchWork[row].y = id;
-    if (cfg.rows == 1u) writePendingKey(id, item.x);
+    if (cfg.rows == 1u)
+        writePendingKey(id, item.x);
 }
 
 void publishClass(uint row) {
     uvec4 item = batchWork[row];
-    if (item.w == 0u) return;
+    if (item.w == 0u)
+        return;
     uint id = batchWork[item.z].y;
     if (id == missingGeometryKey) {
         atomicOr(arithmeticStatus[0], 64u);
@@ -157,10 +186,14 @@ void publishClass(uint row) {
 
 void main() {
     uint index = gl_GlobalInvocationID.x;
-    if (index >= cfg.rows) return;
-    if (cfg.stage == 1u && cfg.rows == 1u) writePendingKey(missingGeometryKey, 0u);
-    if (stopped()) return;
-    if (cfg.stage == 0u) resetKeys(index);
+    if (index >= cfg.rows)
+        return;
+    if (cfg.stage == 1u && cfg.rows == 1u)
+        writePendingKey(missingGeometryKey, 0u);
+    if (stopped())
+        return;
+    if (cfg.stage == 0u)
+        resetKeys(index);
     else if (cfg.stage == 1u) {
         releaseSlot(index);
         if (cfg.rows == 1u) {
@@ -168,8 +201,10 @@ void main() {
             assignClass(index);
             publishClass(index);
         }
-    }
-    else if (cfg.stage == 2u) lookupDirectory(index);
-    else if (cfg.stage == 3u) assignClass(index);
-    else if (cfg.stage == 4u) publishClass(index);
+    } else if (cfg.stage == 2u)
+        lookupDirectory(index);
+    else if (cfg.stage == 3u)
+        assignClass(index);
+    else if (cfg.stage == 4u)
+        publishClass(index);
 }
