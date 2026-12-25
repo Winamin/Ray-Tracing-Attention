@@ -1,6 +1,6 @@
 # Model compiler
 
-`rt-compile` translates a source model into the resident asset directory and builds the native worker for its geometry. `rt-build` rebuilds the worker from an existing asset directory. This page lists the current compiler features; the top-level [README](README.md) covers the runtime.
+`rt-compile` translates a source model into the resident asset directory and builds the native worker for its geometry. `rt-build` rebuilds the worker from an existing asset directory. This page covers the compiler; the top-level [README](README.md) covers the runtime.
 
 ```powershell
 python -m pip install ".[compiler]"
@@ -31,7 +31,7 @@ Use a separate output directory for the packed NVFP4 asset and pass its `optical
 
 ```powershell
 rt-compile "path/to/QwenPaw-Flash-9B-NVFP4.gguf" --output .local/models/qwenpaw-nvfp4
-rt-chat --asset .local/models/qwenpaw-nvfp4/optical_model.bin --attention-backend rt_function --mlp-backend rt_function
+rt-chat --asset .local/models/qwenpaw-nvfp4/optical_model.bin --backend rt_function
 ```
 
 GGML tensor type 40 holds 64 E2M1 weights in 36 bytes. Its first 32-bit word contains four UE4M3 scales, one per 16 weights. The other eight words contain the weight nibbles. The compiler accepts unit tensor-wide scales. It reads separate projection tensors as well as row-concatenated Q/K/V, recurrent QKV/gate, and recurrent beta/alpha.
@@ -43,7 +43,11 @@ The exported matrix descriptor uses type 168 for tiled NVFP4. Within each tile o
 ```text
 rt-compile SOURCE [--output DIR] [--inspect] [--no-build] [--activate]
                   [--fp16] [--fp16-scope SCOPE]
+                  [--mantissa {shader,rt}] [--shader-fp16 | --no-shader-fp16]
+                  [--optimize | --no-optimize]
 rt-build DIR [--output DIR]
+                  [--mantissa {shader,rt}] [--shader-fp16 | --no-shader-fp16]
+                  [--optimize | --no-optimize]
 ```
 
 | Option | Effect |
@@ -54,6 +58,9 @@ rt-build DIR [--output DIR]
 | `--activate` | Write `active_model.json` so `rt-chat` uses the new model by default. |
 | `--fp16` | Decode the selected Q4_K, Q6_K, or NVFP4 coefficients to F16 at export time. |
 | `--fp16-scope SCOPE` | Which tensors `--fp16` converts: `all` (default), `recurrent_ffn`, `ffn`, `ffn_word`, or `geometry`. |
+| `--mantissa` | Mantissa backend compiled into the worker: `shader` (default) or `rt` triangle intersections. |
+| `--shader-fp16` | Compile NVFP4 group inner products with shader FP16 arithmetic. Distinct from the export-time `--fp16` cast. |
+| `--optimize` / `--no-optimize` | Enable the resident optimized path (default) or restore history BLAS micro-rays and eager vocabulary construction. |
 
 Export runs the shape and format checks for the complete graph before it opens an output stream, then prints one progress line per layer.
 
@@ -92,7 +99,7 @@ The specification fingerprint (16 hex characters) seeds the build cache.
 1. writes `rt_model_config.h` and `rt_layer_map.hpp` from the specification defines;
 2. compiles the shader set for the model, adding the prefill, ordered-detector, or split-local shaders only when the specification needs them, at Vulkan 1.2 or 1.3 and with `-Os` for the split-local and prefill-decode modules;
 3. validates every module with `spirv-val`;
-4. links `rt_optical_resident.exe` from `native/src/optical_resident.cpp` with a C++17 compiler.
+4. links the native C++ worker executable with a C++17 compiler.
 
 Required tools:
 
@@ -102,9 +109,11 @@ Required tools:
 | SPIR-V validator | `spirv-val` next to the shader compiler, otherwise `spirv-val` | `RT_SPIRV_VAL` |
 | C++ compiler | `g++` | `CXX` |
 
-Builds are cached in `RT_HOME/build/<key>`. A cached build is reused when the executable exists and its `complete` marker matches the key. The key covers the generated model configuration, native sources, the build script, and glslang's vector-decode support.
+Builds are cached in `RT_HOME/build/<key>`. A cached build is reused when the executable exists and its `complete` marker matches the key. The key covers the generated model configuration, native sources, the build script, glslang's vector-decode support, and the feature switches `RT_MANTISSA`, `RT_SHADER_FP16`, and `RT_OPTIMIZE` (set by `--mantissa`, `--shader-fp16`, and `--optimize`).
 
 ## Environment
+
+Compiler-specific variables are listed here.
 
 | Variable | Meaning |
 |---|---|
@@ -113,6 +122,8 @@ Builds are cached in `RT_HOME/build/<key>`. A cached build is reused when the ex
 | `RT_GLSLANG` | Shader compiler path. |
 | `RT_SPIRV_VAL` | SPIR-V validator path. |
 | `CXX` | C++ compiler path. |
+
+Build-time feature switches: `RT_MANTISSA` (`shader` default, or `rt`), `RT_SHADER_FP16` (`0` default, or `1` for shader FP16 group inner products), and `RT_OPTIMIZE` (`1` default). The earlier names `RT_MANTISSA_BACKEND`, `RT_FP16`, and `RT_RESIDENT_OPTIMIZED` remain accepted.
 
 ## Errors
 
