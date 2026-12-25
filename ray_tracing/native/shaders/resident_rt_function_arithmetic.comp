@@ -48,25 +48,24 @@ void main() {
                 barrier();
             }
             float reference = maximumNodes[0];
-            for (uint axis = lane; axis < cfg.columns; axis += 128u)
-                arithmeticValues[cfg.scratch + row * cfg.columns + axis] =
-                    rtExp(rtSubtract(arithmeticValues[first + axis], reference));
-            memoryBarrierBuffer();
-            barrier();
-        }
-        float partial = 0.0;
-        uint source = cfg.operation == 5u ? cfg.scratch + row * cfg.columns : first;
-        for (uint axis = lane; axis < cfg.columns; axis += 128u)
-            partial = rtAdd(partial, arithmeticValues[source + axis]);
-        float denominator = rtReduce(partial);
-        if (cfg.operation == 3u) {
-            if (lane == 0u)
-                arithmeticValues[cfg.outputOffset + row] = denominator;
-        } else {
+            float partial = 0.0;
+            for (uint axis = lane; axis < cfg.columns; axis += 128u) {
+                float energy = rtExp(rtSubtract(arithmeticValues[first + axis], reference));
+                arithmeticValues[cfg.outputOffset + row * cfg.columns + axis] = energy;
+                partial = rtAdd(partial, energy);
+            }
+            float denominator = rtReduce(partial);
             for (uint axis = lane; axis < cfg.columns; axis += 128u)
                 arithmeticValues[cfg.outputOffset + row * cfg.columns + axis] =
-                    rtDivide(arithmeticValues[source + axis], denominator);
+                    rtDivide(arithmeticValues[cfg.outputOffset + row * cfg.columns + axis], denominator);
+            return;
         }
+        float partial = 0.0;
+        for (uint axis = lane; axis < cfg.columns; axis += 128u)
+            partial = rtAdd(partial, arithmeticValues[first + axis]);
+        float denominator = rtReduce(partial);
+        if (lane == 0u)
+            arithmeticValues[cfg.outputOffset + row] = denominator;
         return;
     }
     if (cfg.operation == 6u) {

@@ -555,7 +555,8 @@ public:
         bind(initialSet, true);
         if (geometrySpace)
             for (uint32_t operation=0;operation<(geometryKeyBatch?12u:11u);operation++)
-                geometryPipelines[operation]=e.pipeline("resident_rt_function_model",layout,operation,matrixBatchRows,0xffffffffu,wordTile,128u);
+                if (operation != 8u)
+                    geometryPipelines[operation]=e.pipeline("resident_rt_function_model",layout,operation,matrixBatchRows,0xffffffffu,wordTile,128u);
         if (geometryKeyBatch)
             geometryKeyPipeline=e.pipeline("resident_rt_function_key_index",layout,0u,1u,0xffffffffu,wordTile,128u);
         if (nvfp4Table)
@@ -563,7 +564,7 @@ public:
             for (uint32_t stage = 0; stage < 3u; ++stage)
                 nvfp4Pipelines[stage] = e.pipeline("resident_rt_function_nvfp4", layout, stage);
             for (uint32_t tile : {2u, 4u, 8u})
-                if (tile * RT_NVFP4_COLUMN_TILE * 8u * sizeof(float) + 32u <= deviceLimits.maxComputeSharedMemorySize)
+                if (tile * (RT_NVFP4_COLUMN_TILE + 1u) * 8u * sizeof(float) + 32u <= deviceLimits.maxComputeSharedMemorySize)
                     nvfp4Pipelines[tile == 2u ? 3u : tile == 4u ? 4u : 5u] =
                         e.pipeline(("resident_rt_function_nvfp4_batch" + std::to_string(tile)).c_str(), layout, tile == 2u ? 3u : tile == 4u ? 4u : 5u, 1u, 0xffffffffu, wordTile, nvfp4BatchWidth);
         }

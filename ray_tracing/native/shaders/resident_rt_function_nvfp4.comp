@@ -15,19 +15,23 @@ layout(std430, binding = 56) buffer GeometryFP4Table {
 layout(std430, binding = 57) buffer GeometryFP4Partials {
     float fp4Partials[];
 };
+// The compact global table keeps (v, 3v) per coordinate; the shared consumer
+// expands the eight E2M1 levels with a one-float bank-conflict padding.
+const uint fp4TileStride = RT_NVFP4_COLUMN_TILE + 1u;
 // Each workgroup covers one column tile per coordinate in the triangle query.
 shared uint fp4WideTiles[RT_PRODUCT_COORDINATES];
 #if RT_NVFP4_TOKEN_BATCH <= 1
 // The single-token consumer stages its input table in shared memory. Dynamic
 // subgroup lane shuffles crash Adreno's shader compiler; shared reads are an
 // exact-value substitute and give identical products.
-shared float fp4TileTable[RT_NVFP4_COLUMN_TILE * 8u];
+shared float fp4TileTable[8u * fp4TileStride];
 #endif
 uint rtLocalQueries = 0u;
 #define RT_FUNCTION_LOCAL_COUNTER
 #if RT_RESIDENT_OPTIMIZED
 #define RT_FUNCTION_DISABLE_COUNTER
 #endif
+#define RT_FUNCTION_PUBLISH_ERROR
 #include "rt_function_arithmetic.glsl"
 #include "resident_rt_function_projection_store.glsl"
 
@@ -132,37 +136,32 @@ void buildTable(Projection p, uint token) {
     for (uint i = 0u; i < count; ++i) {
         float v = x[i];
         uint axis = first + i;
-        uint at = (token * p.columns + axis) * 8u;
-        fp4Table[at + 2u] = v;
+        uint at = (token * p.columns + axis) * 2u;
+        fp4Table[at] = v;
         if (fp4WideTiles[(localFirst + i) / RT_NVFP4_COLUMN_TILE] != 0u) {
-            // Wide tiles use only the untouched FP32 input and this marker.
-            if (axis % RT_NVFP4_COLUMN_TILE == 0u)
-                fp4Table[at] = 1.0;
+            // Wide tiles keep only the original FP32 input; canonical NaN in
+            // the second slot marks the tile for the fixed-point path.
+            fp4Table[at + 1u] = axis % RT_NVFP4_COLUMN_TILE == 0u ? uintBitsToFloat(0x7fc00000u) : 0.0;
             continue;
         }
         uint bits = floatBitsToUint(v);
         float three = (bits & RT_MAGNITUDE) == 0u
                           ? v
                           : uintBitsToFloat(floatBitsToUint(rtScale(triple[i], exponent[i])) ^ (bits & RT_SIGN));
-        fp4Table[at + 0u] = 0.0;
-        fp4Table[at + 1u] = v * 0.5;
-        fp4Table[at + 3u] = three * 0.5;
-        fp4Table[at + 4u] = v * 2.0;
-        fp4Table[at + 5u] = three;
-        fp4Table[at + 6u] = v * 4.0;
-        fp4Table[at + 7u] = three * 2.0;
+        fp4Table[at + 1u] = three;
     }
 }
 
 bool wideTile(Projection p, uint token, uint columnTile) {
-    return fp4Table[(token * p.columns + columnTile * RT_NVFP4_COLUMN_TILE) * 8u] != 0.0;
+    return floatBitsToUint(fp4Table[(token * p.columns + columnTile * RT_NVFP4_COLUMN_TILE) * 2u + 1u]) ==
+           0x7fc00000u;
 }
 
 #if RT_NVFP4_TOKEN_BATCH <= 1
 void projectTile(Projection p, uint token, uint channel, uint columnTile) {
 #if !RT_RESIDENT_OPTIMIZED
     if (channel < p.channels && cfg.index == 7u && (columnTile & 1u) == 0u && !wordBlockHit(channel, columnTile / 2u))
-        atomicOr(arithmeticStatus[0], 64u);
+        rtError(64u);
 #endif
     // This decision depends only on workgroup Y/Z, never on the output lane.
     // The reducer computes wide tiles directly and does not read their partials.
@@ -176,10 +175,18 @@ void projectTile(Projection p, uint token, uint channel, uint columnTile) {
     uint bank = uint(cfg.index == 7u);
     base += (first / RT_NVFP4_BLOCK_COLUMNS) * RT_NVFP4_BLOCK_WORDS * stride;
     uint tableColumns = min(RT_NVFP4_COLUMN_TILE, p.columns - first);
-    uint tableFloats = tableColumns * 8u;
-    uint tableBase = (token * p.columns + first) * 8u;
-    for (uint index = gl_LocalInvocationIndex; index < tableFloats; index += gl_WorkGroupSize.x)
-        fp4TileTable[index] = fp4Table[tableBase + index];
+    for (uint index = gl_LocalInvocationIndex; index < tableColumns; index += gl_WorkGroupSize.x) {
+        uint at = (token * p.columns + first + index) * 2u;
+        float v = fp4Table[at], three = fp4Table[at + 1u];
+        fp4TileTable[0u * fp4TileStride + index] = 0.0;
+        fp4TileTable[1u * fp4TileStride + index] = v * 0.5;
+        fp4TileTable[2u * fp4TileStride + index] = v;
+        fp4TileTable[3u * fp4TileStride + index] = three * 0.5;
+        fp4TileTable[4u * fp4TileStride + index] = v * 2.0;
+        fp4TileTable[5u * fp4TileStride + index] = three;
+        fp4TileTable[6u * fp4TileStride + index] = v * 4.0;
+        fp4TileTable[7u * fp4TileStride + index] = three * 2.0;
+    }
     barrier();
     float sum = 0.0;
     for (uint block = 0u; block < blocks; ++block) {
@@ -195,17 +202,16 @@ void projectTile(Projection p, uint token, uint channel, uint columnTile) {
 #endif
             for (uint part = 0u; part < 4u; ++part) {
                 uint packed = (part & 1u) == 0u ? low : high;
-                uint tableAt = (block * RT_NVFP4_BLOCK_COLUMNS + group * 16u + part * 4u) * 8u;
+                uint tableAt = block * RT_NVFP4_BLOCK_COLUMNS + group * 16u + part * 4u;
                 for (uint i = 0u; i < 4u; ++i) {
                     uint code = (packed >> (8u * i + 4u * (part >> 1u))) & 15u;
-                    float product = fp4TileTable[tableAt + i * 8u + (code & 7u)];
+                    float product = fp4TileTable[(code & 7u) * fp4TileStride + tableAt + i];
+                    float signedProduct =
+                        uintBitsToFloat(floatBitsToUint(product) ^ ((code & 8u) << 28u));
 #if RT_FP16
-                    float16_t term = float16_t(product);
-                    if ((code & 8u) != 0u)
-                        term = -term;
-                    dot += term;
+                    dot += float16_t(signedProduct);
 #else
-                    dot += uintBitsToFloat(floatBitsToUint(product) ^ ((code & 8u) << 28u));
+                    dot += signedProduct;
 #endif
                 }
             }
@@ -228,7 +234,7 @@ void projectTile(Projection p, uint token, uint channel, uint columnTile) {
 // independent tokens query their own input tables.  Specialization makes the
 // token count and accumulator indexing static; the single-token consumer above
 // stays separate to preserve its decode register footprint.
-const uint batchTokenCount = operation == 3u ? 2u : operation == 4u ? 4u : 8u;
+const uint batchTokenCount = uint(RT_NVFP4_TOKEN_BATCH);
 #if RT_NVFP4_TOKEN_BATCH == 2 || RT_NVFP4_TOKEN_BATCH == 4
 #if RT_NVFP4_TOKEN_BATCH == 2
 #define BatchVector vec2
@@ -243,9 +249,7 @@ const uint batchTokenCount = operation == 3u ? 2u : operation == 4u ? 4u : 8u;
 #define BatchHalf f16vec4
 #endif
 #endif
-shared BatchVector batchVector[RT_NVFP4_COLUMN_TILE * 8u];
-#else
-
+shared BatchVector batchVector[8u * fp4TileStride];
 #endif
 
 #if RT_NVFP4_TOKEN_BATCH == 2 || RT_NVFP4_TOKEN_BATCH == 4
@@ -256,21 +260,36 @@ void projectTokenTile(Projection p, uint firstToken, uint channel, uint columnTi
             mask |= 1u << t;
     if (mask == 0u)
         return;
-    const uint tokenWords = RT_NVFP4_COLUMN_TILE * 8u;
     uint first = columnTile * RT_NVFP4_COLUMN_TILE;
-    uint words = min(RT_NVFP4_COLUMN_TILE, p.columns - first) * 8u;
-    uint tableAt = (firstToken * p.columns + first) * 8u;
-    uint tableStep = p.columns * 8u;
-    for (uint index = gl_LocalInvocationIndex; index < tokenWords; index += gl_WorkGroupSize.x) {
-        uint at = tableAt + min(index, words - 1u);
-        batchVector[index] =
-            BatchVector((mask & 1u) != 0u ? fp4Table[at] : 0.0, (mask & 2u) != 0u ? fp4Table[at + tableStep] : 0.0
+    uint tableColumns = min(RT_NVFP4_COLUMN_TILE, p.columns - first);
+    uint tableAt = (firstToken * p.columns + first) * 2u;
+    uint tableStep = p.columns * 2u;
+    for (uint index = gl_LocalInvocationIndex; index < tableColumns; index += gl_WorkGroupSize.x) {
+        uint at = tableAt + index * 2u;
+        BatchVector v = BatchVector((mask & 1u) != 0u ? fp4Table[at] : 0.0,
+                                    (mask & 2u) != 0u ? fp4Table[at + tableStep] : 0.0
 #if RT_NVFP4_TOKEN_BATCH == 4
-                        ,
-                        (mask & 4u) != 0u ? fp4Table[at + 2u * tableStep] : 0.0,
-                        (mask & 8u) != 0u ? fp4Table[at + 3u * tableStep] : 0.0
+                                    ,
+                                    (mask & 4u) != 0u ? fp4Table[at + 2u * tableStep] : 0.0,
+                                    (mask & 8u) != 0u ? fp4Table[at + 3u * tableStep] : 0.0
 #endif
-            );
+        );
+        BatchVector three = BatchVector((mask & 1u) != 0u ? fp4Table[at + 1u] : 0.0,
+                                        (mask & 2u) != 0u ? fp4Table[at + 1u + tableStep] : 0.0
+#if RT_NVFP4_TOKEN_BATCH == 4
+                                        ,
+                                        (mask & 4u) != 0u ? fp4Table[at + 1u + 2u * tableStep] : 0.0,
+                                        (mask & 8u) != 0u ? fp4Table[at + 1u + 3u * tableStep] : 0.0
+#endif
+        );
+        batchVector[0u * fp4TileStride + index] = BatchVector(0.0);
+        batchVector[1u * fp4TileStride + index] = v * 0.5;
+        batchVector[2u * fp4TileStride + index] = v;
+        batchVector[3u * fp4TileStride + index] = three * 0.5;
+        batchVector[4u * fp4TileStride + index] = v * 2.0;
+        batchVector[5u * fp4TileStride + index] = three;
+        batchVector[6u * fp4TileStride + index] = v * 4.0;
+        batchVector[7u * fp4TileStride + index] = three * 2.0;
     }
     barrier();
     uint sourceRow = physicalWeightRow(coefficientMode(p.format), min(channel, p.channels - 1u));
@@ -296,16 +315,14 @@ void projectTokenTile(Projection p, uint firstToken, uint channel, uint columnTi
                 uint packed = (part & 1u) == 0u ? low : high;
                 for (uint i = 0u; i < 4u; ++i) {
                     uint code = (packed >> (8u * i + 4u * (part >> 1u))) & 15u;
-                    uint lookup = (k + part * 4u + i) * 8u + (code & 7u);
+                    uint lookup = (code & 7u) * fp4TileStride + k + part * 4u + i;
                     BatchVector product = batchVector[lookup];
+                    BatchVector signedProduct =
+                        uintBitsToFloat(floatBitsToUint(product) ^ BatchBits((code & 8u) << 28u));
 #if RT_FP16
-                    BatchHalf term = BatchHalf(product);
-                    if ((code & 8u) != 0u)
-                        dots -= term;
-                    else
-                        dots += term;
+                    dots += BatchHalf(signedProduct);
 #else
-                    dots += uintBitsToFloat(floatBitsToUint(product) ^ BatchBits((code & 8u) << 28u));
+                    dots += signedProduct;
 #endif
                 }
             }
@@ -333,8 +350,8 @@ void projectTokenTile(Projection p, uint firstToken, uint channel, uint columnTi
     }
 }
 #else
-shared vec4 batchVector[RT_NVFP4_COLUMN_TILE * 8u];
-shared vec4 batchVectorHigh[RT_NVFP4_COLUMN_TILE * 8u];
+shared vec4 batchVector[8u * fp4TileStride];
+shared vec4 batchVectorHigh[8u * fp4TileStride];
 void projectTokenTile(Projection p, uint firstToken, uint channel, uint columnTile) {
     uint mask = 0u;
     for (uint t = 0u; t < 8u; ++t)
@@ -342,23 +359,44 @@ void projectTokenTile(Projection p, uint firstToken, uint channel, uint columnTi
             mask |= 1u << t;
     if (mask == 0u)
         return;
-    const uint tokenWords = RT_NVFP4_COLUMN_TILE * 8u;
     uint first = columnTile * RT_NVFP4_COLUMN_TILE;
-    uint words = min(RT_NVFP4_COLUMN_TILE, p.columns - first) * 8u;
-    uint tableAt = (firstToken * p.columns + first) * 8u;
-    uint tableStep = p.columns * 8u;
-    for (uint index = gl_LocalInvocationIndex; index < tokenWords; index += gl_WorkGroupSize.x) {
-        uint at = tableAt + min(index, words - 1u);
-        batchVector[index] =
-            vec4((mask & 1u) != 0u ? fp4Table[at] : 0.0, (mask & 2u) != 0u ? fp4Table[at + tableStep] : 0.0
-
-                 ,
-                 (mask & 4u) != 0u ? fp4Table[at + 2u * tableStep] : 0.0,
-                 (mask & 8u) != 0u ? fp4Table[at + 3u * tableStep] : 0.0);
-        batchVectorHigh[index] = vec4((mask & 16u) != 0u ? fp4Table[at + 4u * tableStep] : 0.0,
-                                      (mask & 32u) != 0u ? fp4Table[at + 5u * tableStep] : 0.0,
-                                      (mask & 64u) != 0u ? fp4Table[at + 6u * tableStep] : 0.0,
-                                      (mask & 128u) != 0u ? fp4Table[at + 7u * tableStep] : 0.0);
+    uint tableColumns = min(RT_NVFP4_COLUMN_TILE, p.columns - first);
+    uint tableAt = (firstToken * p.columns + first) * 2u;
+    uint tableStep = p.columns * 2u;
+    for (uint index = gl_LocalInvocationIndex; index < tableColumns; index += gl_WorkGroupSize.x) {
+        uint at = tableAt + index * 2u;
+        vec4 vLow = vec4((mask & 1u) != 0u ? fp4Table[at] : 0.0,
+                         (mask & 2u) != 0u ? fp4Table[at + tableStep] : 0.0,
+                         (mask & 4u) != 0u ? fp4Table[at + 2u * tableStep] : 0.0,
+                         (mask & 8u) != 0u ? fp4Table[at + 3u * tableStep] : 0.0);
+        vec4 threeLow = vec4((mask & 1u) != 0u ? fp4Table[at + 1u] : 0.0,
+                             (mask & 2u) != 0u ? fp4Table[at + 1u + tableStep] : 0.0,
+                             (mask & 4u) != 0u ? fp4Table[at + 1u + 2u * tableStep] : 0.0,
+                             (mask & 8u) != 0u ? fp4Table[at + 1u + 3u * tableStep] : 0.0);
+        vec4 vHigh = vec4((mask & 16u) != 0u ? fp4Table[at + 4u * tableStep] : 0.0,
+                          (mask & 32u) != 0u ? fp4Table[at + 5u * tableStep] : 0.0,
+                          (mask & 64u) != 0u ? fp4Table[at + 6u * tableStep] : 0.0,
+                          (mask & 128u) != 0u ? fp4Table[at + 7u * tableStep] : 0.0);
+        vec4 threeHigh = vec4((mask & 16u) != 0u ? fp4Table[at + 1u + 4u * tableStep] : 0.0,
+                              (mask & 32u) != 0u ? fp4Table[at + 1u + 5u * tableStep] : 0.0,
+                              (mask & 64u) != 0u ? fp4Table[at + 1u + 6u * tableStep] : 0.0,
+                              (mask & 128u) != 0u ? fp4Table[at + 1u + 7u * tableStep] : 0.0);
+        batchVector[0u * fp4TileStride + index] = vec4(0.0);
+        batchVector[1u * fp4TileStride + index] = vLow * 0.5;
+        batchVector[2u * fp4TileStride + index] = vLow;
+        batchVector[3u * fp4TileStride + index] = threeLow * 0.5;
+        batchVector[4u * fp4TileStride + index] = vLow * 2.0;
+        batchVector[5u * fp4TileStride + index] = threeLow;
+        batchVector[6u * fp4TileStride + index] = vLow * 4.0;
+        batchVector[7u * fp4TileStride + index] = threeLow * 2.0;
+        batchVectorHigh[0u * fp4TileStride + index] = vec4(0.0);
+        batchVectorHigh[1u * fp4TileStride + index] = vHigh * 0.5;
+        batchVectorHigh[2u * fp4TileStride + index] = vHigh;
+        batchVectorHigh[3u * fp4TileStride + index] = threeHigh * 0.5;
+        batchVectorHigh[4u * fp4TileStride + index] = vHigh * 2.0;
+        batchVectorHigh[5u * fp4TileStride + index] = threeHigh;
+        batchVectorHigh[6u * fp4TileStride + index] = vHigh * 4.0;
+        batchVectorHigh[7u * fp4TileStride + index] = threeHigh * 2.0;
     }
     barrier();
     uint sourceRow = physicalWeightRow(coefficientMode(p.format), min(channel, p.channels - 1u));
@@ -384,20 +422,18 @@ void projectTokenTile(Projection p, uint firstToken, uint channel, uint columnTi
                 uint packed = (part & 1u) == 0u ? low : high;
                 for (uint i = 0u; i < 4u; ++i) {
                     uint code = (packed >> (8u * i + 4u * (part >> 1u))) & 15u;
-                    uint lookup = (k + part * 4u + i) * 8u + (code & 7u);
+                    uint lookup = (code & 7u) * fp4TileStride + k + part * 4u + i;
                     vec4 product = batchVector[lookup];
+                    uvec4 signMask = uvec4((code & 8u) << 28u);
+                    vec4 signedProduct = uintBitsToFloat(floatBitsToUint(product) ^ signMask);
+                    vec4 signedProductHigh =
+                        uintBitsToFloat(floatBitsToUint(batchVectorHigh[lookup]) ^ signMask);
 #if RT_FP16
-                    f16vec4 term = f16vec4(product), termHigh = f16vec4(batchVectorHigh[lookup]);
-                    if ((code & 8u) != 0u) {
-                        dots -= term;
-                        dotsHigh -= termHigh;
-                    } else {
-                        dots += term;
-                        dotsHigh += termHigh;
-                    }
+                    dots += f16vec4(signedProduct);
+                    dotsHigh += f16vec4(signedProductHigh);
 #else
-                    dots += uintBitsToFloat(floatBitsToUint(product) ^ uvec4((code & 8u) << 28u));
-                    dotsHigh += uintBitsToFloat(floatBitsToUint(batchVectorHigh[lookup]) ^ uvec4((code & 8u) << 28u));
+                    dots += signedProduct;
+                    dotsHigh += signedProductHigh;
 #endif
                 }
             }
@@ -527,7 +563,7 @@ float wideProjection(Projection p, uint token, uint channel) {
                 uint weightDigits = scaleDigits * doubleLevels[code & 7u];
                 if (weightDigits == 0u)
                     continue;
-                uint bits = floatBitsToUint(fp4Table[(token * p.columns + k + axis) * 8u + 2u]);
+                uint bits = floatBitsToUint(fp4Table[(token * p.columns + k + axis) * 2u]);
                 uint magnitude = bits & RT_MAGNITUDE;
                 if (magnitude == 0u)
                     continue;

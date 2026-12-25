@@ -157,6 +157,7 @@ void assignClass(uint row) {
     uint available = atomicAdd(geometryKeyClasses[0], 0xffffffffu);
     if (available == 0u || available > cfg.capacity) {
         atomicOr(arithmeticStatus[0], 64u);
+        atomicOr(control[3], 8192u | 64u);
         return;
     }
     uint id = geometryKeyClasses[freeKey(available - 1u)], start = packet(row), dest = savedKey(id);
@@ -178,6 +179,7 @@ void publishClass(uint row) {
     uint id = batchWork[item.z].y;
     if (id == missingGeometryKey) {
         atomicOr(arithmeticStatus[0], 64u);
+        atomicOr(control[3], 8192u | 64u);
         return;
     }
     geometryKeyClasses[geometrySlotClass(keySlot(row))] = id;

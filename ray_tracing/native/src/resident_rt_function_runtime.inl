@@ -3,7 +3,7 @@ static constexpr uint32_t geometryKeyMergeInterval = 16u;
 
 // These indices are shared with resident_rt_function_nvfp4.comp and the asset descriptors.
 enum NVFP4Matrix : uint32_t { nvQuery, nvKey, nvOutput, nvGate, nvDown, nvUp, nvAttentionGate, nvHead, nvValue };
-static constexpr uint32_t nvfp4Magnitudes = 8u;
+static constexpr uint32_t nvfp4TableWords = 2u; // compact (v, 3v) table per coordinate
 static constexpr uint32_t nvfp4AttentionInputMask = (1u << nvQuery) | (1u << nvKey) | (1u << nvAttentionGate) | (1u << nvValue);
 static constexpr uint32_t nvfp4Tiles(uint32_t count, uint32_t width) { return count / width + uint32_t(count % width != 0u); }
 static constexpr uint32_t nvfp4BuildGroups(uint32_t cols) { return nvfp4Tiles(cols, RT_NVFP4_COLUMN_TILE * RT_PRODUCT_COORDINATES); }
@@ -39,7 +39,7 @@ bool supportsNVFP4Shape(uint32_t rows, uint32_t cols) const
         && nvfp4Tiles(rows, RT_NVFP4_TILE_ROWS) <= deviceLimits.maxComputeWorkGroupCount[0]
         && nvfp4BuildGroups(cols) <= deviceLimits.maxComputeWorkGroupCount[0]
         && columnTiles <= deviceLimits.maxComputeWorkGroupCount[2]
-        && uint64_t(cols) * nvfp4Magnitudes <= maxWords && uint64_t(rows) * columnTiles <= maxWords;
+        && uint64_t(cols) * nvfp4TableWords <= maxWords && uint64_t(rows) * columnTiles <= maxWords;
 }
 
 void allocateNVFP4(const std::vector<uint32_t> &p)
@@ -78,7 +78,7 @@ void allocateNVFP4(const std::vector<uint32_t> &p)
             uint32_t rows = nvfp4Rows(l, matrix), cols = nvfp4Columns(l, matrix);
             if ((metadata & 255u) != RT_NVFP4_TILED_TYPE || !supportsNVFP4Shape(rows, cols)) continue;
             nvfp4Matrices[l] |= 1u << matrix;
-            tablePerToken = std::max<uint64_t>(tablePerToken, uint64_t(cols) * nvfp4Magnitudes);
+            tablePerToken = std::max<uint64_t>(tablePerToken, uint64_t(cols) * nvfp4TableWords);
             partialsPerToken = std::max<uint64_t>(partialsPerToken, uint64_t(rows) * nvfp4Tiles(cols, RT_NVFP4_COLUMN_TILE));
         }
     }
@@ -101,7 +101,7 @@ void allocateNVFP4(const std::vector<uint32_t> &p)
     if (tablePerToken)
         nvfp4BatchRows = uint32_t(std::min<uint64_t>(nvfp4BatchRows, maxWords / std::max(tablePerToken, partialsPerToken)));
     // The LM head consumes only the final token of a prompt.
-    uint64_t tableWords = std::max<uint64_t>(tablePerToken * nvfp4BatchRows, nvfp4Head ? uint64_t(MODEL_D) * nvfp4Magnitudes : 0u);
+    uint64_t tableWords = std::max<uint64_t>(tablePerToken * nvfp4BatchRows, nvfp4Head ? uint64_t(MODEL_D) * nvfp4TableWords : 0u);
     uint64_t partialWords = std::max<uint64_t>(partialsPerToken * nvfp4BatchRows,
         nvfp4Head ? uint64_t(MODEL_V) * nvfp4Tiles(MODEL_D, RT_NVFP4_COLUMN_TILE) : 0u);
     if (!nvfp4BatchRows || tableWords > maxWords || partialWords > maxWords)
@@ -263,15 +263,10 @@ void geometryDispatch(VkCommandBuffer c, ResidentConfig cfg, uint32_t operation,
     bindCompute(c,geometryPipelines[operation],target?target:layerSets[cfg.layer]);
     vkCmdPushConstants(c,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(cfg),&cfg);
     uint32_t bucket=operation>=5u&&operation<=7u?1u:operation==4u||operation<=1u?2u:0u;
-    uint32_t stamp=operation==8u?~0u:startRT(c,bucket);
+    uint32_t stamp=startRT(c,bucket);
     vkCmdDispatch(c,x,y,z);
     syncCompute(c);
     endRT(c,stamp);
-}
-
-void geometryPublishError(VkCommandBuffer c, ResidentConfig cfg)
-{
-    geometryDispatch(c,cfg,8u,1u);
 }
 
 bool projectGeometryAttention(VkCommandBuffer c, ResidentConfig cfg, VkDescriptorSet target)
@@ -298,7 +293,6 @@ bool projectGeometryAttention(VkCommandBuffer c, ResidentConfig cfg, VkDescripto
         geometryDispatch(c, cfg, 4u, channels, groups, 1u, target);
     }
     else return false;
-    geometryPublishError(c, cfg);
     return true;
 }
 
@@ -364,7 +358,6 @@ void executeGeometryMLP(VkCommandBuffer c,ResidentConfig cfg)
         geometryDispatch(c,cfg,1u,MODEL_D,rows);
     if(cfg.debug==4u)
         vkCmdWriteTimestamp(c,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,e.timestamps,3u);
-    geometryPublishError(c,cfg);
 }
 
 void executeGeometryAttention(VkCommandBuffer c,ResidentConfig cfg,VkDeviceSize weightsOffset=VK_WHOLE_SIZE)
@@ -391,7 +384,6 @@ void executeGeometryAttention(VkCommandBuffer c,ResidentConfig cfg,VkDeviceSize 
             sync(c);
         }
     }
-    geometryPublishError(c,cfg);
 }
 
 void executeGeometryWord(VkCommandBuffer c,ResidentConfig cfg)
@@ -409,7 +401,6 @@ void executeGeometryWord(VkCommandBuffer c,ResidentConfig cfg)
     geometryDispatch(c,cfg,6u,128u);
     wordMark(c,cfg,2u);
     geometryDispatch(c,cfg,7u,1u);
-    geometryPublishError(c,cfg);
     wordMark(c,cfg,3u);
 }
 

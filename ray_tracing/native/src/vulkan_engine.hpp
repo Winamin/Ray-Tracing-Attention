@@ -383,9 +383,27 @@ public:
         bool integerDot = false;
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "Qwen pure optical";
-        app.apiVersion = VK_MAKE_VERSION(1, 3, 0);
+        uint32_t loaderVersion = VK_MAKE_VERSION(1, 2, 0);
+        auto enumerateInstanceVersion =
+            reinterpret_cast<PFN_vkEnumerateInstanceVersion>(vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"));
+        if (enumerateInstanceVersion)
+            enumerateInstanceVersion(&loaderVersion);
+        app.apiVersion = std::min(loaderVersion, VK_MAKE_VERSION(1, 3, 0));
+        uint32_t instanceExtensionCount = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &instanceExtensionCount, nullptr);
+        std::vector<VkExtensionProperties> availableInstanceExtensions(instanceExtensionCount);
+        vkEnumerateInstanceExtensionProperties(nullptr, &instanceExtensionCount, availableInstanceExtensions.data());
+        const bool portabilityEnumeration =
+            std::any_of(availableInstanceExtensions.begin(), availableInstanceExtensions.end(), [](const auto &p)
+                        { return std::strcmp(p.extensionName, "VK_KHR_portability_enumeration") == 0; });
+        std::vector<const char *> instanceExtensions;
+        if (portabilityEnumeration)
+            instanceExtensions.push_back("VK_KHR_portability_enumeration");
         VkInstanceCreateInfo ii{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ii.pApplicationInfo = &app;
+        ii.flags = portabilityEnumeration ? 0x00000001u : 0u; // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+        ii.enabledExtensionCount = uint32_t(instanceExtensions.size());
+        ii.ppEnabledExtensionNames = instanceExtensions.empty() ? nullptr : instanceExtensions.data();
         check(vkCreateInstance(&ii, nullptr, &instance), "create Vulkan instance");
         uint32_t count{};
         check(vkEnumeratePhysicalDevices(instance, &count, nullptr), "count GPU");
@@ -540,6 +558,7 @@ public:
         storageBufferUpdateAfterBind = v12Query.descriptorBindingStorageBufferUpdateAfterBind != VK_FALSE;
         ssboNonUniformIndexing = v12Query.shaderStorageBufferArrayNonUniformIndexing != VK_FALSE;
         shaderFloat16 = v12Query.shaderFloat16 != VK_FALSE;
+        const bool vulkanMemoryModel = v12Query.vulkanMemoryModel != VK_FALSE && v12Query.vulkanMemoryModelDeviceScope != VK_FALSE;
         const char *fp16 = std::getenv("RT_SHADER_FP16");
         if (!fp16) fp16 = std::getenv("RT_FP16");
         if (fp16 && std::strcmp(fp16, "1") == 0 && !shaderFloat16)
@@ -547,8 +566,8 @@ public:
         asUpdateAfterBind = as.descriptorBindingAccelerationStructureUpdateAfterBind != VK_FALSE;
         if (integerDot && !dot.shaderIntegerDotProduct)
             throw std::runtime_error("Integer dot product unavailable");
-        cooperativeMatrix = hasCooperative && half.shaderFloat16 && coop.cooperativeMatrix;
-        cooperativeMatrix2 = hasCooperative2 && maintenance.maintenance4 && storage16.storageBuffer16BitAccess && coopKHR.cooperativeMatrix && coop2.cooperativeMatrixWorkgroupScope && coop2.cooperativeMatrixFlexibleDimensions && coop2.cooperativeMatrixTensorAddressing && coop2.cooperativeMatrixBlockLoads && coop2.cooperativeMatrixReductions && coop2.cooperativeMatrixConversions && coop2.cooperativeMatrixPerElementOperations;
+        cooperativeMatrix = hasCooperative && half.shaderFloat16 && coop.cooperativeMatrix && vulkanMemoryModel;
+        cooperativeMatrix2 = hasCooperative2 && maintenance.maintenance4 && storage16.storageBuffer16BitAccess && coopKHR.cooperativeMatrix && coop2.cooperativeMatrixWorkgroupScope && coop2.cooperativeMatrixFlexibleDimensions && coop2.cooperativeMatrixTensorAddressing && coop2.cooperativeMatrixBlockLoads && coop2.cooperativeMatrixReductions && coop2.cooperativeMatrixConversions && coop2.cooperativeMatrixPerElementOperations && vulkanMemoryModel;
         cooperativeMatrix2 = cooperativeMatrix2 && hasVector && vectorDecode.cooperativeMatrixDecodeVector && half.shaderFloat16 && features.features.shaderInt16 && features.features.shaderInt64 && (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_CLUSTERED_BIT);
         if (cooperativeMatrix)
         {
@@ -606,6 +625,11 @@ public:
         }
         if (shaderFloat16)
             v12Create.shaderFloat16 = VK_TRUE;
+        if (cooperativeMatrix || cooperativeMatrix2)
+        {
+            v12Create.vulkanMemoryModel = VK_TRUE;
+            v12Create.vulkanMemoryModelDeviceScope = VK_TRUE;
+        }
         if (useUpdateAfterBind)
         {
             v12Create.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
@@ -613,7 +637,7 @@ public:
         }
         if (integerDot)
             address.pNext = &dot;
-        if (useDescriptorIndexing || shaderFloat16)
+        if (useDescriptorIndexing || shaderFloat16 || cooperativeMatrix || cooperativeMatrix2)
         {
             if (cooperativeMatrix2 && cooperativeMatrix)
                 (hasVector ? vectorDecode.pNext : storage16.pNext) = &v12Create;
@@ -648,6 +672,9 @@ public:
         qi.queueCount = 1;
         qi.pQueuePriorities = &priority;
         std::vector<const char *> extensions{"VK_KHR_acceleration_structure", "VK_KHR_ray_query", "VK_KHR_deferred_host_operations"};
+        if (std::any_of(available.begin(), available.end(), [](const auto &p)
+                        { return std::strcmp(p.extensionName, "VK_KHR_portability_subset") == 0; }))
+            extensions.push_back("VK_KHR_portability_subset");
         if (integerDot)
             extensions.push_back("VK_KHR_shader_integer_dot_product");
         if (cooperativeMatrix)

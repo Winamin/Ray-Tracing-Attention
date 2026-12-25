@@ -18,12 +18,7 @@ vec3 rtMantissaTriple(float first, float second, float third) {
                           1u << RT_PRODUCT_FIELD, vec3(second, third, -first), 0.0, vec3(0.0, 0.0, RT_PRODUCT_LEG), 1.0);
     while (rayQueryProceedEXT(ray)) {}
     if (rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
-        atomicOr(arithmeticStatus[0], 1u | (128u << RT_PRODUCT_FIELD));
-        return vec3(uintBitsToFloat(0x7fc00000u));
-    }
-    if (rayQueryGetIntersectionInstanceCustomIndexEXT(ray, true) != RT_PRODUCT_FIELD ||
-        rayQueryGetIntersectionPrimitiveIndexEXT(ray, true) != 0u) {
-        atomicOr(arithmeticStatus[0], 2u);
+        rtError(1u | (128u << RT_PRODUCT_FIELD));
         return vec3(uintBitsToFloat(0x7fc00000u));
     }
     return RT_PRODUCT_SCALE * vec3(rayQueryGetIntersectionTEXT(ray, true),

@@ -9,8 +9,15 @@ struct RTBinaryOperand {
 
 bool rtFinite(float v) { return (floatBitsToUint(v) & RT_MAGNITUDE) < RT_INFINITY; }
 
-float rtInvalid(uint flag) {
+void rtError(uint flag) {
+#ifdef RT_FUNCTION_PUBLISH_ERROR
+    atomicOr(control[3], 8192u | flag);
+#endif
     atomicOr(arithmeticStatus[0], flag);
+}
+
+float rtInvalid(uint flag) {
+    rtError(flag);
     return uintBitsToFloat(0x7fc00000u);
 }
 
@@ -44,6 +51,10 @@ float rtScale(float value, int shift) {
     uint sign = bits & RT_SIGN;
     uint magnitude = bits & RT_MAGNITUDE;
     if (magnitude == 0u || magnitude >= RT_INFINITY) return value;
+    uint encodedExponent = magnitude >> 23u;
+    int scaledExponent = int(encodedExponent) + shift;
+    if (encodedExponent != 0u && scaledExponent >= 1 && scaledExponent <= 254)
+        return uintBitsToFloat(sign | (uint(scaledExponent) << 23u) | (magnitude & 0x7fffffu));
     RTBinaryOperand operand = rtEncode(value);
     uint fraction = floatBitsToUint(operand.significand) & 0x7fffffu;
     int exponent = operand.exponent + shift;
@@ -73,33 +84,22 @@ void rtCountArithmeticQuery() {
 #endif
 }
 
-float rtIntersectionHit(uint operatorId, vec3 origin, vec3 direction, out uint primitive) {
-    primitive = 0u;
+float rtIntersection(uint operatorId, vec3 origin, vec3 direction) {
     rtCountArithmeticQuery();
     rayQueryEXT query;
-    uint flags = gl_RayFlagsOpaqueEXT;
-    if (operatorId != 3u) flags |= gl_RayFlagsTerminateOnFirstHitEXT;
-    rayQueryInitializeEXT(query, arithmeticAS,
-        flags,
-        1u << operatorId, origin, 0.0, direction, 8.0);
-    while (rayQueryProceedEXT(query)) {}
+    rayQueryInitializeEXT(query, arithmeticAS, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                          1u << operatorId, origin, 0.0, direction, 8.0);
+    while (rayQueryProceedEXT(query)) {
+    }
     if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
-        atomicOr(arithmeticStatus[0], 128u << operatorId);
+        rtError(128u << operatorId);
         return rtInvalid(1u);
     }
-    uint instance=rayQueryGetIntersectionInstanceCustomIndexEXT(query,true);
-    primitive=rayQueryGetIntersectionPrimitiveIndexEXT(query,true);
-    if(instance!=operatorId)return rtInvalid(2u);
     float distance = rayQueryGetIntersectionTEXT(query, true);
     uint bits = floatBitsToUint(distance);
     if ((bits & RT_SIGN) != 0u || (bits & RT_MAGNITUDE) >= RT_INFINITY)
         return rtInvalid(4u);
     return distance;
-}
-
-float rtIntersection(uint operatorId, vec3 origin, vec3 direction) {
-    uint primitive;
-    return rtIntersectionHit(operatorId, origin, direction, primitive);
 }
 
 float rtAdd(float left, float right) {
@@ -116,7 +116,7 @@ float rtAdd(float left, float right) {
     float distance;
     if (((leftBits ^ rightBits) & RT_SIGN) == 0u) {
         distance = rtIntersection(0u, vec3(0.0, alignedB, rtNegate(alignedA)), vec3(0.0, 0.0, 1.0));
-        if(!rtFinite(distance))atomicOr(arithmeticStatus[0],1u<<27);
+        if (!rtFinite(distance)) rtError(1u << 27);
         sign = leftBits & RT_SIGN;
     } else {
         if (leftMagnitude == rightMagnitude) return 0.0;
@@ -134,7 +134,7 @@ float rtAdd(float left, float right) {
         }
         distance = rtIntersection(0u, vec3(0.0, larger, smaller), vec3(0.0, 0.0, 1.0));
         if(!rtFinite(distance)) {
-            atomicOr(arithmeticStatus[0],1u<<28);
+            rtError(1u << 28);
         }
         sign = (leftLarger ? leftBits : rightBits) & RT_SIGN;
     }
@@ -157,14 +157,8 @@ uint rtMaximumChoice(float left, float right) {
     bool negative = (leftBits & RT_SIGN) != 0u;
     if (leftMagnitude == 0u) return negative ? 0u : 1u;
     if (rightMagnitude == 0u) return negative ? 1u : 0u;
-    RTBinaryOperand a = rtEncode(left), b = rtEncode(right);
-    int commonExponent = max(a.exponent, b.exponent);
-    float alignedA = rtScale(a.significand, a.exponent - commonExponent);
-    float alignedB = rtScale(b.significand, b.exponent - commonExponent);
-    uint primitive;
-    rtIntersectionHit(3u, vec3(alignedA, alignedB, negative ? 0.0 : 4.0),
-                      vec3(0.0, 0.0, negative ? 1.0 : -1.0), primitive);
-    return primitive < 2u ? 0u : 1u;
+    // Same-sign finite non-zero values: IEEE magnitude order is a bit compare.
+    return ((leftMagnitude > rightMagnitude) != negative) ? 0u : 1u;
 }
 
 float rtMaximum(float left, float right) {
@@ -179,7 +173,7 @@ RTPreparedMultiplier rtPrepareMultiplier(float value) {
     if (magnitude >= RT_INFINITY) return RTPreparedMultiplier(rtInvalid(8u|(3u<<20)), 0, bits);
     RTBinaryOperand operand = rtEncode(value);
     float inverse = rtIntersection(1u, vec3(0.0), vec3(0.0, 0.0, operand.significand));
-    if(!rtFinite(inverse))atomicOr(arithmeticStatus[0],1u<<31);
+    if (!rtFinite(inverse)) rtError(1u << 31);
     return RTPreparedMultiplier(inverse, operand.exponent, bits);
 }
 
@@ -190,7 +184,7 @@ float rtMultiplyPrepared(float value, RTPreparedMultiplier weight) {
     if (magnitude == 0u || (weight.bits & RT_MAGNITUDE) == 0u) return uintBitsToFloat(sign);
     RTBinaryOperand operand = rtEncode(value);
     float product = rtIntersection(0u, vec3(0.0, operand.significand, 0.0), vec3(0.0, 0.0, weight.inverse));
-    if(!rtFinite(product))atomicOr(arithmeticStatus[0],1u<<29);
+    if (!rtFinite(product)) rtError(1u << 29);
     return uintBitsToFloat(floatBitsToUint(rtScale(product, operand.exponent + weight.exponent)) | sign);
 }
 
@@ -257,7 +251,7 @@ float rtMultiply(float left, float right) {
     if (aMagnitude == 0u || bMagnitude == 0u) return uintBitsToFloat((leftBits ^ rightBits) & RT_SIGN);
     RTBinaryOperand a = rtEncode(left), b = rtEncode(right);
     float inverse = rtIntersection(1u, vec3(0.0), vec3(0.0, 0.0, b.significand));
-    if(!rtFinite(inverse))atomicOr(arithmeticStatus[0],1u<<31);
+    if (!rtFinite(inverse)) rtError(1u << 31);
     if ((floatBitsToUint(inverse) & RT_MAGNITUDE) >= RT_INFINITY) return inverse;
     float product = rtIntersection(0u, vec3(0.0, a.significand, 0.0), vec3(0.0, 0.0, inverse));
     uint sign = (leftBits ^ rightBits) & RT_SIGN;
@@ -272,7 +266,7 @@ float rtDivide(float numerator, float denominator) {
     if (aMagnitude == 0u) return uintBitsToFloat(sign);
     RTBinaryOperand a = rtEncode(numerator), b = rtEncode(denominator);
     float quotient = rtIntersection(0u, vec3(0.0, a.significand, 0.0), vec3(0.0, 0.0, b.significand));
-    if(!rtFinite(quotient))atomicOr(arithmeticStatus[0],1u<<30);
+    if (!rtFinite(quotient)) rtError(1u << 30);
     return uintBitsToFloat(floatBitsToUint(rtScale(quotient, a.exponent - b.exponent)) | sign);
 }
 

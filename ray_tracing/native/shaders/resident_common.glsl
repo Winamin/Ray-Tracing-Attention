@@ -58,7 +58,7 @@ const uint WORD_BLOCK_WIDTH=256u,WORD_BLOCKS=RT_HIDDEN_SIZE/WORD_BLOCK_WIDTH;
 const uint WORD_MASK_WORDS=(WORD_BLOCKS+31u)/32u,WORD_MASK=8192u+V;
 const uint WORD_QUEUE=WORD_MASK+V*WORD_MASK_WORDS;
 const uint ROUTE_BANKS=4u,FEATURE_WIDTH=RT_MIDDLE_SIZE,FEATURE_ROW=16u+FEATURE_WIDTH*2u,FEATURE_TILES=(FEATURE_WIDTH+FEATURE_TILE-1u)/FEATURE_TILE;
-shared float reduction[16];
+shared float reduction[32];
 float angularSign(uint bank,uint axis,uint coordinate){return (bitCount(coordinate&(1u<<(bank*2u+axis)))&1)==0?1.0:-1.0;}
 uint featureBanks(){return cfg.padding0==1u?ROUTE_BANKS:1u;}
 #if RT_RESIDENT_OPTIMIZED
@@ -86,7 +86,6 @@ float wordValue(uint word,uint axis){
 return tokenEmbedding(word,axis);
 }
 uint basisWord(uint at){return basis[nonuniformEXT(at>>RT_BASIS_CHUNK_SHIFT)].words[at&(RT_BASIS_CHUNK_WORDS-1u)];}
-uint wordBits(uint word,uint axis){uint at=word*D+axis;return (basisWord(at/2u)>>((at%2u)*16u))&65535u;}
 float sum128(float value){
     value=subgroupAdd(value);
     if(gl_SubgroupInvocationID==0u)reduction[gl_SubgroupID]=value;
@@ -145,14 +144,6 @@ uint headCount(){return parameters[blockBase()+23u];}
 uint headWidth(){return parameters[blockBase()+26u]==1u?RT_ATTENTION_HEAD_DIM:HD;}
 float coordinatePhase(uint pair,uint time){uint activePairs=parameters[blockBase()+29u]/2u,local=pair%(headWidth()/2u);return local<activePairs?float(time)*pow(float(RT_ROPE_THETA),-float(local)/float(activePairs)):0.0;}
 vec2 opticalTransfer(uint packed){return vec2(uintBitsToFloat(packed<<16u),uintBitsToFloat(packed&0xffff0000u));}
-uint measuredCoefficient(uint reference){
-    uint fraction=reference&127u,exponent=(reference>>7u)&255u,sign=reference&32768u;
-    if(exponent==0u&&fraction==0u)return reference;
-    uint shift=exponent==0u?uint(7-findMSB(fraction)):0u;
-    uint normalized=(126u<<7u)|((fraction<<shift)&127u);
-    uint measured=(control[scalarCacheOffset()+normalized]>>16u)&127u;
-    return exponent==0u?sign|(((128u|measured)>>shift)&127u):sign|(exponent<<7u)|measured;
-}
 #include "resident_quant.glsl"
 vec2 geometricWeight(uint offset,uint metadata,uint channel,uint cols,uint pack){
 return quantizedTransfer(offset,metadata,channel,cols,pack);
