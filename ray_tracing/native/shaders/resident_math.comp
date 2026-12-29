@@ -2,6 +2,15 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 #include "resident_common.glsl"
+#if RT_OP_EMBEDDING || RT_OP_NORM || RT_OP_ROPE || RT_OP_STATE
+#include "resident_rt_math.glsl"
+#endif
+#if !RT_OP_NORM
+#define rtGroupInvSqrt inversesqrt
+#endif
+#if !RT_OP_ROPE
+#define rtRotate rotation
+#endif
 layout(constant_id = 1) const uint matrixRows = 1u;
 layout(constant_id = 2) const uint projectionKind = 0xffffffffu;
 layout(constant_id = 6) const uint readoutUnroll = 1u;
@@ -60,7 +69,17 @@ void main() {
     if (operation == 0u) {
         row = job;
         uint token = cfg.mode == 1u ? control[0] : prompt[row + cfg.index];
-        float square = 0;
+#if RT_OP_EMBEDDING
+        uint type = parameters[13] & 255u;
+        if ((type == NVFP4_ROW_MAJOR || type == NVFP4_TILE128) && coefficientMode(parameters[13]) == 0u) {
+            for (uint c = lane * 2u; c < D; c += 256u) {
+                vec2 value = rtEmbeddingPair(token, c);
+                state[row * D + c] = value.x;
+                state[row * D + c + 1u] = value.y;
+            }
+            return;
+        }
+#endif
         for (uint c = lane; c < D; c += 128u) {
             float value = wordValue(token, c);
             state[row * D + c] = value;
@@ -73,7 +92,7 @@ void main() {
         float square = 0;
         for (uint c = lane; c < D; c += 128u)
             square += state[row * D + c] * state[row * D + c];
-        float inv = inversesqrt(sum128(square) / float(D) + float(RT_NORM_EPSILON));
+        float inv = rtGroupInvSqrt(sum128(square) / float(D) + float(RT_NORM_EPSILON));
         float norm = 0, px = 0, py = 0;
         bool emit = cfg.padding0 == 2u && cfg.index == 1u;
         for (uint c = lane; c < D; c += 128u) {
@@ -89,7 +108,7 @@ void main() {
             }
         }
         if (emit) {
-            norm = inversesqrt(sum128(norm) / float(D) + float(RT_NORM_EPSILON));
+            norm = rtGroupInvSqrt(sum128(norm) / float(D) + float(RT_NORM_EPSILON));
             px = sum128(px);
             py = sum128(py);
             if (lane == 0u)
@@ -203,8 +222,8 @@ void main() {
             return;
         uint c = row * A + pair * 2u, slot = keySlot(row);
         float phase = coordinatePhase(pair, absolute(row));
-        vec2 q = rotation(vec2(queries[c], queries[c + 1u]), phase),
-             k = rotation(vec2(keys[c], keys[c + 1u]), phase + pf(parameters[base + 2u] + pair));
+        vec2 q = rtRotate(vec2(queries[c], queries[c + 1u]), phase),
+             k = rtRotate(vec2(keys[c], keys[c + 1u]), phase + pf(parameters[base + 2u] + pair));
         queries[c] = q.x;
         queries[c + 1u] = q.y;
         keys[c] = k.x;
@@ -328,8 +347,8 @@ void main() {
         qs = sum128(qs);
         ks = sum128(ks);
         float factor = parameters[base + 30u] == 1u ? float(hd) : 1.0;
-        qs = inversesqrt(qs / factor + float(RT_NORM_EPSILON));
-        ks = inversesqrt(ks / factor + float(RT_NORM_EPSILON));
+        qs = rtGroupInvSqrt(qs / factor + float(RT_NORM_EPSILON));
+        ks = rtGroupInvSqrt(ks / factor + float(RT_NORM_EPSILON));
         for (uint c = lane; c < hd; c += 128u) {
             uint at = row * A + head * hd + c;
             queries[at] *= qs * pf(parameters[base + 24u] + head * hd + c);
@@ -344,7 +363,7 @@ void main() {
             float v = detector[row * A + head * hd + c];
             square += v * v;
         }
-        float inv = inversesqrt(sum128(square) / float(hd) + float(RT_NORM_EPSILON));
+        float inv = rtGroupInvSqrt(sum128(square) / float(hd) + float(RT_NORM_EPSILON));
         for (uint c = lane; c < hd; c += 128u) {
             uint at = row * A + head * hd + c;
             float gate = feedForward[row * W + head * hd + c];
@@ -446,6 +465,34 @@ void main() {
     if (operation == 18u) {
         uint head = job;
         float a = 0, b = 0;
+#if RT_NVFP4_CONTROL
+        // In the two small NVFP4 matrices the row count is exactly H.
+        // Specialize the final tile stride and share the normalized load.
+        const uint tailRows = H % RT_NVFP4_TILE_ROWS == 0u ? 0u : H;
+        const uint format = NVFP4_TILE128 | (tailRows << 11u);
+        for (uint c = lane; c < D; c += 128u) {
+            float x = normalized[row * D + c];
+            uint group = (c >> 4u) & 3u;
+            uint block = (c / RT_NVFP4_BLOCK_COLUMNS) * RT_NVFP4_BLOCK_WORDS;
+            uint word = block + 1u + 2u * group + ((c >> 2u) & 1u);
+            uint scaleAt = nvfp4WordAddress(0u, format, head, D, block);
+            uint codeAt = nvfp4WordAddress(0u, format, head, D, word);
+            uint shift = (c & 3u) * 8u + ((c >> 3u) & 1u) * 4u;
+            uint left = parameters[base + 36u], right = parameters[base + 35u];
+            uint sa = nvfp4LoadWord(0u, left + scaleAt), sb = nvfp4LoadWord(0u, right + scaleAt);
+            uint ca = nvfp4LoadWord(0u, left + codeAt), cb = nvfp4LoadWord(0u, right + codeAt);
+            float wa = nvfp4Scale((sa >> (8u * group)) & 255u) * nvfp4Levels[(ca >> shift) & 15u];
+            float wb = nvfp4Scale((sb >> (8u * group)) & 255u) * nvfp4Levels[(cb >> shift) & 15u];
+#if RT_OP_STATE
+            vec2 products = rtPairScale(vec2(wa, wb), x);
+            a += products.x;
+            b += products.y;
+#else
+            a += x * wa;
+            b += x * wb;
+#endif
+        }
+#else
         // Adreno's shader compiler miscompiles two inlined quantizedWeight calls
         // in one loop (the second accumulation reads garbage); separate loops
         // produce identical arithmetic on every backend.
@@ -455,6 +502,7 @@ void main() {
         for (uint c = lane; c < D; c += 128u)
             b += normalized[row * D + c] *
                  quantizedWeight(0u, parameters[base + 35u], parameters[base + 39u], head, D, c);
+#endif
         a = sum128(a);
         b = sum128(b);
         if (lane == 0u) {
@@ -489,8 +537,8 @@ void main() {
             qs += q * q;
             ks += k * k;
         }
-        qs = inversesqrt(sum128(qs) + float(RT_NORM_EPSILON));
-        ks = inversesqrt(sum128(ks) + float(RT_NORM_EPSILON));
+        qs = rtGroupInvSqrt(sum128(qs) + float(RT_NORM_EPSILON));
+        ks = rtGroupInvSqrt(sum128(ks) + float(RT_NORM_EPSILON));
         for (uint c = lane; c < HD; c += 128u) {
             uint at = frameOffset(row) + head * HD + c;
             opticalMemory[at] = floatBitsToUint(frame(row, head * HD + c) * qs);
@@ -519,8 +567,13 @@ void main() {
             vec2 s0 = fieldPair(offset + c * 2u), s1 = fieldPair(offset + (c + 32u) * 2u);
             for (uint t = 0u; t < cfg.rows; t++) {
                 float decay = auxiliary[t * H * 2u + head * 2u], beta = auxiliary[t * H * 2u + head * 2u + 1u];
+#if RT_OP_STATE
+                s0 = rtPairScale(s0, decay);
+                s1 = rtPairScale(s1, decay);
+#else
                 s0 *= decay;
                 s1 *= decay;
+#endif
                 uint axis = head * HD + c * 2u;
                 vec2 k0 = vec2(frame(t, S + axis), frame(t, S + axis + 1u)),
                      k1 = vec2(frame(t, S + axis + 64u), frame(t, S + axis + 65u));
@@ -528,8 +581,13 @@ void main() {
                      m1 = signedEnergy(k1, s1, false);
                 float received = subgroupAdd(p0.x + p0.y + p1.x + p1.y) - subgroupAdd(m0.x + m0.y + m1.x + m1.y);
                 float delta = (frame(t, 2u * S + head * HD + value) - received) * beta;
+#if RT_OP_STATE
+                s0 = rtSumTwo(s0, rtPairScale(k0, delta));
+                s1 = rtSumTwo(s1, rtPairScale(k1, delta));
+#else
                 s0 += k0 * delta;
                 s1 += k1 * delta;
+#endif
                 vec2 q0 = vec2(frame(t, axis), frame(t, axis + 1u)) / sqrt(float(HD)),
                      q1 = vec2(frame(t, axis + 64u), frame(t, axis + 65u)) / sqrt(float(HD));
                 p0 = signedEnergy(q0, s0, true);
@@ -562,7 +620,11 @@ void main() {
             for (uint j = 0u; j < 2u; j++) {
                 uint pair = c + j * gl_SubgroupSize;
                 if (pair < HD / 2u) {
+#if RT_OP_STATE
+                    s[j] = rtPairScale(s[j], decay);
+#else
                     s[j] *= decay;
+#endif
                     uint axis = head * HD + pair * 2u;
                     k[j] = vec2(frame(t, S + axis), frame(t, S + axis + 1u));
                     vec2 p = signedEnergy(k[j], s[j], true), m = signedEnergy(k[j], s[j], false);
@@ -577,7 +639,11 @@ void main() {
             for (uint j = 0u; j < 2u; j++) {
                 uint pair = c + j * gl_SubgroupSize;
                 if (pair < HD / 2u) {
+#if RT_OP_STATE
+                    s[j] = rtSumTwo(s[j], rtPairScale(k[j], delta));
+#else
                     s[j] += k[j] * delta;
+#endif
                     uint axis = head * HD + pair * 2u;
                     vec2 q = vec2(frame(t, axis), frame(t, axis + 1u)) / sqrt(float(HD));
                     vec2 p = signedEnergy(q, s[j], true), m = signedEnergy(q, s[j], false);
@@ -648,7 +714,7 @@ void main() {
             px += value * angularSign(bank, 0u, c);
             py += value * angularSign(bank, 1u, c);
         }
-        float inv = inversesqrt(sum128(square) / float(D) + float(RT_NORM_EPSILON));
+        float inv = rtGroupInvSqrt(sum128(square) / float(D) + float(RT_NORM_EPSILON));
         px = sum128(px);
         py = sum128(py);
         if (lane == 0u)

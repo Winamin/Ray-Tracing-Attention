@@ -1,5 +1,7 @@
 #pragma once
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <vulkan/vulkan_core.h>
 #include "cooperative_matrix.hpp"
 #include <algorithm>
@@ -19,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "resident_pipeline_cache.hpp"
 
 using Clock = std::chrono::steady_clock;
 static void check(VkResult r, const char *label)
@@ -68,8 +71,9 @@ public:
     VkCommandPool pool{};
     VkFence fence{};
     VkQueryPool timestamps{};
+    ResidentPipelineCache residentPipelines;
     uint32_t timestampCount{};
-    bool cooperativeMatrix{}, cooperativeMatrix2{};
+    bool cooperativeMatrix{}, cooperativeMatrix2{}, cooperativeF16Panel{};
     bool descriptorIndexing{}, asUpdateAfterBind{}, storageBufferUpdateAfterBind{}, ssboNonUniformIndexing{}, shaderFloat16{};
     VkDeviceSize maxMemoryAllocationSize{~VkDeviceSize(0)};
     uint32_t maxPerStageDescriptorAS{}, maxDescriptorSetAS{}, maxPerStageDescriptorUABAS{}, maxDescriptorSetUABAS{};
@@ -371,7 +375,9 @@ public:
         if (operation != 0xffffffffu)
             pi.stage.pSpecializationInfo = &specialization;
         VkPipeline result{};
-        auto r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pi, nullptr, &result);
+        auto r = vkCreateComputePipelines(device, residentPipelines.handle, 1, &pi, nullptr, &result);
+        if (r != VK_SUCCESS && std::getenv("RT_TRACE_PIPELINES"))
+            std::cerr << "pipeline " << name << " failed: " << int(r) << std::endl;
         vkDestroyShaderModule(device, module, nullptr);
         check(r, "create pipeline");
         return result;
@@ -569,6 +575,27 @@ public:
         cooperativeMatrix = hasCooperative && half.shaderFloat16 && coop.cooperativeMatrix && vulkanMemoryModel;
         cooperativeMatrix2 = hasCooperative2 && maintenance.maintenance4 && storage16.storageBuffer16BitAccess && coopKHR.cooperativeMatrix && coop2.cooperativeMatrixWorkgroupScope && coop2.cooperativeMatrixFlexibleDimensions && coop2.cooperativeMatrixTensorAddressing && coop2.cooperativeMatrixBlockLoads && coop2.cooperativeMatrixReductions && coop2.cooperativeMatrixConversions && coop2.cooperativeMatrixPerElementOperations && vulkanMemoryModel;
         cooperativeMatrix2 = cooperativeMatrix2 && hasVector && vectorDecode.cooperativeMatrixDecodeVector && half.shaderFloat16 && features.features.shaderInt16 && features.features.shaderInt64 && (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_CLUSTERED_BIT);
+        if (cooperativeMatrix2)
+        {
+            // Feature bits alone do not guarantee a valid MMA shape.
+            // The NVFP4 and causal attention panels are all multiples of
+            // 32x32x32 with 256 lanes and non-saturating FP32 accumulation.
+            auto get = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV>(
+                vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV"));
+            uint32_t n = 0;
+            if (get && get(physical, &n, nullptr) == VK_SUCCESS && n)
+            {
+                std::vector<VkCooperativeMatrixFlexibleDimensionsPropertiesNV> shapes(n, {VkStructureType(1000593001)});
+                if (get(physical, &n, shapes.data()) == VK_SUCCESS)
+                    cooperativeF16Panel = std::any_of(shapes.begin(), shapes.begin() + n, [](const auto &p) {
+                        return p.scope == VK_SCOPE_WORKGROUP_NV && p.workgroupInvocations == 256u &&
+                            !p.saturatingAccumulation && p.AType == VK_COMPONENT_TYPE_FLOAT16_NV &&
+                            p.BType == VK_COMPONENT_TYPE_FLOAT16_NV && p.CType == VK_COMPONENT_TYPE_FLOAT32_NV &&
+                            p.ResultType == VK_COMPONENT_TYPE_FLOAT32_NV && p.MGranularity && p.NGranularity &&
+                            p.KGranularity && !(32u % p.MGranularity) && !(32u % p.NGranularity) && !(32u % p.KGranularity);
+                    });
+            }
+        }
         if (cooperativeMatrix)
         {
             auto get = (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV)vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesNV");
@@ -746,6 +773,7 @@ public:
         if (!device)
             return;
         vkDeviceWaitIdle(device);
+        residentPipelines.release(device);
         if (timestamps)
             vkDestroyQueryPool(device, timestamps, nullptr);
         if (fence)

@@ -77,7 +77,7 @@ public:
             uint32_t primitives = perInstance / 3;
             VkAccelerationStructureBuildSizesInfoKHR sizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
             e.getSizes(e.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &primitives, &sizes);
-            auto *storage = e.buffer(sizes.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
+            auto *storage = e.buffer(sizes.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
             leaf.storage = storage;
             leaf.scratch = e.buffer(std::max(sizes.buildScratchSize, sizes.updateScratchSize) + e.alignment, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
             VkAccelerationStructureCreateInfoKHR ci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
@@ -112,7 +112,7 @@ public:
             bi.pGeometries = &topGeometry.back();
             VkAccelerationStructureBuildSizesInfoKHR sizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
             e.getSizes(e.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &primitives, &sizes);
-            auto *storage = e.buffer(sizes.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
+            auto *storage = e.buffer(sizes.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
             topScratch.push_back(e.buffer(std::max(sizes.buildScratchSize, sizes.updateScratchSize) + e.alignment, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT));
             topStorage.push_back(storage);
             VkAccelerationStructureCreateInfoKHR ci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
@@ -141,7 +141,11 @@ public:
         if (!onlyTop)
             for (uint32_t i = initial && topGroup == ~0u ? 0u : first; i < (initial && topGroup == ~0u ? count : active); i++)
             {
-                auto &leaf = leaves[i];
+                // A ring update may span the last and first leaves in one
+                // build. Each destination and scratch region must be unique.
+                if (i >= count && (first >= count || active - first > count))
+                    throw std::runtime_error("Invalid wrapped BLAS update");
+                auto &leaf = leaves[i < count ? i : i - count];
                 VkAccelerationStructureBuildGeometryInfoKHR bi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
                 bi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
                 bi.flags = buildFlags;

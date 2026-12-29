@@ -1,0 +1,156 @@
+#version 460
+// Adapted from ggml-org/llama.cpp, mul_mm_cm2.comp, f3b407ca1bfeeecebf9e9ef19fcd6eed565bd70a.
+// Copyright (c) 2023-2026 The ggml authors. MIT license in THIRD_PARTY.md.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#if RT_VECTOR_DECODE
+#extension GL_NV_cooperative_matrix_decode_vector : require
+#endif
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "resident_common.glsl"
+// A is the original tile128 NVFP4 buffer. B is a padded row-major
+// binary16 view of the current input only. Accumulate and store in FP32.
+layout(std430, binding = 56) readonly buffer TensorScales { float rowScale[]; };
+layout(constant_id = 1) const uint BM = 64;
+layout(constant_id = 2) const uint BN = 64;
+layout(constant_id = 6) const uint BK = 32;
+layout(std430, binding = 22) readonly buffer MatrixInput { float16_t data_b[]; };
+layout(set=0,binding=46) uniform accelerationStructureEXT arithmeticAS;
+layout(std430,binding=47) buffer GeometryStatus { uint arithmeticStatus[]; };
+#define RT_FUNCTION_PUBLISH_ERROR
+#include "rt_function_arithmetic.glsl"
+#include "resident_rt_function_projection_store.glsl"
+#include "resident_nvfp4_layout.glsl"
+#define GROUP_A_BUDGET (8u * 1024u * 1024u)
+#define MAT_TYPE float16_t
+#define ACC_TYPE float
+#define data_a matrices[cfg.layer].values
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer decodeBufA { uint raw[9]; };
+
+uint descriptorAt() {
+    return blockBase() + (cfg.index == 8u ? 32u : 9u + 2u * cfg.index);
+}
+
+// A vector of four consecutive columns shares one scale and one packed
+// word. The low and high nibbles of a byte are eight columns apart.
+// coopMatLoadTensorNV supplies logical block coordinates. Apply the
+// physical row permutation and the tail tile stride before either load.
+f16vec4 decodeWeight(uint descriptor, uint row, uint axis) {
+    uint offset = parameters[descriptor], format = parameters[descriptor + 1u];
+    uint physical = physicalWeightRow(coefficientMode(format), row);
+    uint block = axis / RT_NVFP4_BLOCK_COLUMNS * RT_NVFP4_BLOCK_WORDS;
+    uint at = nvfp4WordAddress(offset, format, physical, cfg.checkpoint, block);
+    uint tileStart = physical / RT_NVFP4_TILE_ROWS * RT_NVFP4_TILE_ROWS;
+    uint rows = format >> 11u;
+    uint stride = rows == 0u ? RT_NVFP4_TILE_ROWS : min(RT_NVFP4_TILE_ROWS, rows - tileStart);
+    uint group = (axis >> 4u) & 3u;
+    uint scale = (data_a[at] >> (group * 8u)) & 255u;
+    uint word = data_a[at + (1u + 2u * group + ((axis >> 2u) & 1u)) * stride];
+    uint digits = word >> (((axis >> 3u) & 1u) * 4u);
+    // Unpack two FP16 pairs into FP32, then compensate their exponent
+    // bias before the matrix conversion. All scaled E2M1 values fit.
+    uint even = ((digits & 0x00070007u) << 9u) | ((digits & 0x00080008u) << 12u);
+    uint odd = ((digits & 0x07000700u) << 1u) | ((digits & 0x08000800u) << 4u);
+    return f16vec4(vec4(unpackHalf2x16(even), unpackHalf2x16(odd)).xzyw * (16384.0 * nvfp4Scale(scale)));
+}
+
+f16vec4 mmDecodeA_v(const in decodeBufA bl, const in uint bc[2], const in uint ci[2]) {
+    return decodeWeight(descriptorAt(), bc[0], bc[1] * RT_NVFP4_BLOCK_COLUMNS + ci[1]);
+}
+float16_t mmDecodeA(const in decodeBufA bl, const in uint bc[2], const in uint ci[2]) {
+    return mmDecodeA_v(bl, bc, ci)[ci[1] & 3u];
+}
+f16vec4 mmDecodeUp_v(const in decodeBufA bl, const in uint bc[2], const in uint ci[2]) {
+    return decodeWeight(blockBase() + 19u, bc[0], bc[1] * RT_NVFP4_BLOCK_COLUMNS + ci[1]);
+}
+float16_t mmDecodeUp(const in decodeBufA bl, const in uint bc[2], const in uint ci[2]) {
+    return mmDecodeUp_v(bl, bc, ci)[ci[1] & 3u];
+}
+#if RT_VECTOR_DECODE
+#define DECODEFUNCA , mmDecodeA, mmDecodeA_v
+#define DECODEFUNCUP , mmDecodeUp, mmDecodeUp_v
+#else
+#define DECODEFUNCA , mmDecodeA
+#define DECODEFUNCUP , mmDecodeUp
+#endif
+
+float storeProjection(const in uint r, const in uint c, const in float elem, const in uint ir, const in uint ic) {
+    uint row = ic * BN + c;
+    if (row < cfg.rows) {
+        float value = elem * rowScale[row];
+        if (!rtFinite(value)) rtError(8u);
+        geometryStoreProjection(cfg.index, parameters[blockBase() + 26u] == 1u, row, ir * BM + r, value);
+    }
+    return elem;
+}
+
+float storePair(const in uint r, const in uint c, const in float elem, const in float up,
+                const in uint ir, const in uint ic) {
+    uint row = ic * BN + c, channel = ir * BM + r;
+    if (row < cfg.rows) {
+        float scale = rowScale[row];
+        float value = rtSwiGLU(elem * scale, up * scale);
+        if (!rtFinite(value)) rtError(8u);
+        feedForward[row * W + channel] = value;
+        geometryCountGate(row, channel);
+    }
+    return elem;
+}
+
+void main() {
+    if (stopped()) return;
+    const uint end_k = cfg.checkpoint;
+    // L2-friendly workgroup scheduling from llama.cpp.
+    const uint blocks_m = gl_NumWorkGroups.x, blocks_n = gl_NumWorkGroups.y;
+    const uint a_panel_bytes = (BM * end_k) / 2 + (BM * end_k) / 16;
+    const uint group_m = clamp(GROUP_A_BUDGET / max(a_panel_bytes, 1u), 1u, min(blocks_m, 32u));
+    const uint tiles_per_group = group_m * blocks_n;
+    const uint lin = gl_WorkGroupID.y * blocks_m + (gl_WorkGroupID.x % blocks_m);
+    const uint group_id = lin / tiles_per_group;
+    const uint first_m = group_id * group_m;
+    const uint gsize = min(blocks_m - first_m, group_m);
+    const uint in_group = lin - group_id * tiles_per_group;
+    const uint ir = first_m + in_group % gsize;
+    const uint ic = in_group / gsize;
+    const uint pos_a = parameters[descriptorAt()], pos_b = 0u;
+    tensorLayoutNV<2> tensorLayoutA = createTensorLayoutNV(2);
+    tensorLayoutNV<2> tensorLayoutB = createTensorLayoutNV(2);
+    tensorLayoutA = setTensorLayoutBlockSizeNV(tensorLayoutA, 1, 64);
+    tensorLayoutA = setTensorLayoutDimensionNV(tensorLayoutA, blocks_m * BM, end_k);
+    tensorLayoutB = setTensorLayoutDimensionNV(tensorLayoutB, blocks_n * BN, end_k);
+    tensorLayoutA = setTensorLayoutStrideNV(tensorLayoutA, end_k / RT_NVFP4_BLOCK_COLUMNS, 1);
+    tensorLayoutB = setTensorLayoutStrideNV(tensorLayoutB, end_k & ~7u, 1);
+    tensorViewNV<2, false, 1, 0> tensorViewTranspose = createTensorViewNV(2, false, 1, 0);
+    const uint unroll_count = 2u;
+    uint k_iters = end_k / (BK * unroll_count), block_k = 0u;
+    coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum = coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
+    coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> up = coopmat<ACC_TYPE, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
+    for (uint i = 0; i < k_iters; ++i) {
+        // Manually partial unroll
+        [[unroll]] for (uint j = 0; j < unroll_count; ++j) {
+            coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a;
+            coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> mat_b;
+
+            coopMatLoadTensorNV(mat_a, data_a, pos_a, sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCA);
+            coopMatLoadTensorNV(mat_b, data_b, pos_b, sliceTensorLayoutNV(tensorLayoutB, ic * BN, BN, block_k, BK), tensorViewTranspose);
+
+            sum = coopMatMulAdd(mat_a, mat_b, sum);
+            if (operation == 1u) {
+                coopMatLoadTensorNV(mat_a, data_a, parameters[blockBase() + 19u], sliceTensorLayoutNV(tensorLayoutA, ir * BM, BM, block_k, BK) DECODEFUNCUP);
+                up = coopMatMulAdd(mat_a, mat_b, up);
+            }
+            block_k += BK;
+        }
+    }
+    if (operation == 1u)
+        coopMatPerElementNV(sum, sum, storePair, up, ir, ic);
+    else
+        coopMatPerElementNV(sum, sum, storeProjection, ir, ic);
+}

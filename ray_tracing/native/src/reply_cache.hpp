@@ -1,4 +1,5 @@
 #pragma once
+#include <map>
 #include "optical_path_key.hpp"
 
 // The BVH locates angular candidates and validates optical state fingerprints.
@@ -18,14 +19,44 @@ public:
     VkDescriptorSet set{};
     VkPipeline pipeline{};
     uint64_t sceneBytes{};
-    uint32_t cursor{}, size{}, predecessor = 0xffffffffu;
+    uint32_t cursor{}, size{}, unpublished{}, predecessor = 0xffffffffu;
+    uint64_t publications{}, rebuiltTiles{}, refittedTiles{};
+    // A negative test uses one address word already in the generation readback.
+    // Only the GPU can accept a transition. The newest matching slot outlives
+    // every earlier duplicate under FIFO eviction, even for tag collisions.
+    using Tag = std::pair<uint32_t, uint32_t>;
+    struct Slot { Tag tag; bool root; };
+    std::vector<Slot> slots = std::vector<Slot>(nodeCapacity);
+    std::map<Tag, uint32_t> active;
+    std::map<uint32_t, uint32_t> roots;
+    enum class Lookup { Absent, Published, Pending };
+    Lookup lookup(uint32_t position, const Address &address) const
+    {
+        const auto it = active.find({position, address.key[0]});
+        if (it == active.end())
+            return Lookup::Absent;
+        const uint32_t age = (cursor + nodeCapacity - 1u - it->second) % nodeCapacity;
+        return age < unpublished ? Lookup::Pending : Lookup::Published;
+    }
+    // Batch cold work up to the next independent chain, including a chain
+    // truncated by ring eviction. A convergence inside a chain can be
+    // recomputed until the next packet. This never authorizes a cache hit.
+    uint32_t missRun(uint32_t position, uint32_t limit) const
+    {
+        const auto next = roots.upper_bound(position);
+        if (next != roots.end())
+            limit = std::min(limit, next->first - position);
+        if (size == nodeCapacity && slots[cursor].tag.first > position)
+            limit = std::min(limit, slots[cursor].tag.first - position);
+        return limit;
+    }
     struct Config
     {
         uint32_t operation;
         Address address;
         uint32_t position, count, first, index, previous;
     };
-    ReplyTreeCache(Engine &engine, Buffer *controls, Buffer *words, Buffer *paths) : e(engine), scene(engine, nodeCapacity / tile, tile * 6u, 1), control(controls), tokens(words), addresses(paths)
+    ReplyTreeCache(Engine &engine, Buffer *controls, Buffer *words, Buffer *paths) : e(engine), scene(engine, nodeCapacity / tile, tile * 3u, 1), control(controls), tokens(words), addresses(paths)
     {
         receipt = e.buffer(64u * 64u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         nodes = e.buffer(size_t(nodeCapacity) * 96u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -101,31 +132,64 @@ public:
         vkCmdDispatch(c, cfg.operation == 2u ? (cfg.count + 31u) / 32u : 1u, 1, 1);
         Engine::barrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     }
-    void probe(VkCommandBuffer c, Address address, uint32_t position, uint32_t count) { dispatch(c, {1u, address, position, count, 0u, 0u, predecessor}); }
+    // Publish only after a positive tag test. Consecutive cold packets
+    // append to one ring interval, even across separate stream submissions.
+    void publish(VkCommandBuffer c)
+    {
+        if (!unpublished)
+            return;
+        const uint32_t start = (cursor + nodeCapacity - unpublished) % nodeCapacity;
+        const uint32_t first = start / tile;
+        const uint32_t dirty = std::min(nodeCapacity / tile, (start % tile + unpublished + tile - 1u) / tile);
+        // Repartition at tile boundaries even when many short appends filled
+        // the tile. One batched BLAS update and one TLAS update cover a wrap.
+        const bool rebuild = start % tile + unpublished >= tile;
+        scene.build(c, first + dirty, rebuild, false, first, 0u);
+        ++publications;
+        (rebuild ? rebuiltTiles : refittedTiles) += dirty;
+        unpublished = 0u;
+    }
+    void probePublished(VkCommandBuffer c, Address address, uint32_t position, uint32_t count)
+    {
+        dispatch(c, {1u, address, position, count, 0u, 0u, predecessor});
+    }
     void probeParallel(VkCommandBuffer c, uint32_t count)
     {
         if (!count || count > 64u)
             throw std::runtime_error("Parallel optical cache expects 1..64 independent rays");
+        publish(c);
         dispatch(c, {2u, Address{}, 0u, count, 0u, 0u, 0xffffffffu});
     }
     void record(VkCommandBuffer c, Address address, uint32_t position, uint32_t count, uint32_t index)
     {
         dispatch(c, {0u, address, position, count, cursor, index, predecessor});
-        uint32_t first = cursor / tile, last = ((cursor + count - 1u) % nodeCapacity) / tile;
-        if (first <= last)
-            scene.build(c, last + 1u, false, false, first);
-        else
-        {
-            scene.build(c, nodeCapacity / tile, false, false, first);
-            scene.build(c, last + 1u, false, false, 0u);
-        }
     }
-    void commit(uint32_t count)
+    Address commit(uint32_t position, uint32_t count, Address start, const char *successors)
     {
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const uint32_t slot = (cursor + i) % nodeCapacity;
+            auto &old = slots[slot];
+            if (size + i >= nodeCapacity)
+            {
+                auto entry = active.find(old.tag);
+                if (entry->second == slot)
+                    active.erase(entry);
+                if (old.root && !--roots.at(old.tag.first))
+                    roots.erase(old.tag.first);
+            }
+            old = {{position + i, start.key[0]}, !i && predecessor != (cursor + nodeCapacity - 1u) % nodeCapacity};
+            active[old.tag] = slot;
+            if (old.root)
+                ++roots[position];
+            std::memcpy(&start, successors + i * sizeof(Address), sizeof(Address));
+        }
         if (count)
             predecessor = (cursor + count - 1u) % nodeCapacity;
         cursor = (cursor + count) % nodeCapacity;
         size = std::min(nodeCapacity, size + count);
+        unpublished = std::min(nodeCapacity, unpublished + count);
+        return start;
     }
     ~ReplyTreeCache()
     {

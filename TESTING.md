@@ -1,70 +1,40 @@
-# Tests and results
+# Correctness and experiment design
 
-[Introduction](README.md) · [简体中文](TESTING.zh-CN.md)
+[Home](README.md) · [简体中文](TESTING.zh-CN.md) · [Operator map](README.md#seven-optional-operators) · [Paper and implementation](docs/paper/attention_sources.md)
 
-## rt_function NVFP4 results
+The previous experiment suite has been retired. The numerical checks below exist today. The proposed experiments have no published results.
 
-QwenPaw-Flash-9B NVFP4 on an RTX 5060 Ti, driver 621.47. Attention and MLP both use `rt_function`: 24-token prefill, 16-token generation, cache disabled. Values are medians of three warm replays after the initial request. Request throughput includes prefill and generation.
+## Current correctness checks
 
-| Metric | `rt_function` |
-|---|---:|
-| GPU prefill (ms) | 232.99 |
-| GPU decode (token/s) | 46.81 |
-| Request throughput (token/s) | 26.71 |
-
-Repeated runs reproduced the same sequence. These measurements describe speed and generation behavior; no language-quality evaluation is provided.
-
-Replace the asset path with your compiled NVFP4 model and run:
+[tests/test_rt_operators.py](tests/test_rt_operators.py) covers configuration parsing, all 64 embedding code pairs, inverse-root refinement and the ordered-word mapping for vocabulary comparisons. CI runs the checks that require no model.
 
 ```powershell
-rt-chat --asset "path/to/compiled-nvfp4/optical_model.bin" --backend rt_function --mantissa rt `
-    --capacity 512 --prefill-batch 512 --prefill-matrix-rows 8 --batch 16 --max-tokens 16 `
-    --no-cache --no-stream --no-live --no-log --json --benchmark 3 --prompt "用三句话解释为什么三角形求交可以代替乘法。"
+python -m unittest discover -s tests
 ```
 
-`--no-cache` excludes reply replay; `--profile` exposes stage timings. `--mantissa` defaults to `shader`; the command above selects `rt`, the triangle mantissa path measured in the table. Both variants use `rt_function` for Attention, MLP, and the LM Head. The 2026-12-16 RT / Shader comparison and raw data are kept with the local benchmark records.
+Additional Vulkan checks are opt-in through `RT_TEST_MODEL` pointing to a local tiled NVFP4 model directory. They compare leaf representations at fixed operator settings, check embedding and vocabulary selection, and exercise a prefill batch boundary. Bitwise comparisons apply to specific inputs and paths. Enabling `all` can change rounding, so it need not match `none` bit for bit.
 
-The standalone arithmetic interface is `ray_tracing.runtime.rt_function_runtime.RTFunctionRuntime`; its native entry point is `--rt-function-worker`. Use `--query-stats` (or `RT_QUERY_STATS=1`) to enable cumulative arithmetic and history query counters, and leave it off for performance measurements.
+## Proposed experiments
 
-## Shader FP16 arithmetic
+**Research question.** With inputs and arithmetic rules controlled, how does each mechanism affect numerical results and total cost? Establish the actual dispatch and reference outputs before collecting latency. These are planned measurements, separate from the checks above.
 
-`--shader-fp16` (`RT_SHADER_FP16=1`, legacy `RT_FP16`) switches NVFP4 group inner products to shader FP16 arithmetic. Host validation on the RTX 5060 Ti with Qwen3.5-2B NVFP4 (`--mantissa rt`):
+| Question | Controls and interventions | Observations |
+|---|---|---|
+| When does key reuse help? | Hold the query, visible length and per-position values fixed. Use identical, clustered, interleaved and unique packets. Include ring wrap and representative expiry. | Visible positions, distinct keys, occupied eight-position segments, actual dot products, denominator and per-channel errors |
+| How much does a row build cost? | Fix `rt_function`, `ray`, RT mantissas, FP32, optimization on and `--rt-ops none`. Vary only `direct`, `cached` and `geometric`. Include eligible and fallback shapes. | Table construction, acceleration structure build and synchronization, lookup, reduction, peak memory and full projection latency |
+| Which operator changes the result? | On `cached` compare `none` to each single operator, then `qk,pv`, `embedding,norm,rope` and `all`. Repeat interactions on `geometric`. | First differing layer, maximum absolute and relative L2 errors, top token changes and the top-two logit margin |
+| How do recurrent and attention layers differ? | Identify the actual layer type and feed identical token sequences. Use 7, 8 and 9 rows around cooperative dispatch and 31, 32 and 33 around the batch boundary. | State drift by step, layer latency, coverage and fallback reasons |
+| Is there an end-to-end benefit? | Match the model, inputs and inference settings across the standard backend, supported cooperative matrices and the RT configurations above. | Cold start, warm prefill, time to first token, steady-state decode latency per step and peak memory |
 
-| Check | Result |
-|---|---|
-| Greedy output, 12 tokens | Identical to the FP32/SHADER baseline |
-| MLP output difference | relative L2 ≈ 0.11%, max absolute ≈ 1.7e-5 |
-| Per-layer prefill drift | relative L2 ≈ 0.8% |
-| Attention diagnostic | No change |
-| `--no-shader-fp16` build | Bit-exact with the previous baseline |
+### References and inputs
 
-The FP16 path converts each 16-term group sum back to FP32 before applying the UE4M3 scale. Tiles with `|v| >= 8192` use the range-safe FP32 path. A device with shader FP16 enabled requires Vulkan `shaderFloat16`. Adreno 750 device timing for this option has not yet been measured.
+- Freeze the model digest, export settings, token IDs, generation policy and seed. Separate synthetic packets and natural prompts. Stratify by length and duplicate rate. Cover full history and ring windows.
+- Decode the same quantized packets for a per-position CPU FP64 reference with the same eight-bit query rounding rule. Evaluate unrounded queries separately. Require exact discrete lookup and tie ordering. Report absolute and relative L2 errors for continuous values, using only absolute error when the reference norm is zero.
+- Feed fixed continuation tokens for state comparisons. Report free generation separately with the first divergent token and its logit margin. Specify tolerances from primitive error bounds and input ranges in advance. Retain failures and fallbacks.
 
-## Android / Adreno 750
+### Collection and publication
 
-Qwen3.5-2B NVFP4 was verified on a Xiaomi 14 Ultra (Adreno 750, Android 17, Vulkan 1.3.128, driver `V@0762.49`) with both the `shader` and `rt` mantissa paths. Device details and driver workarounds are in [the Adreno 750 notes](docs/architecture/adreno750.md).
-
-| Metric | Result |
-|---|---|
-| Worker initialization | ≈ 78 s |
-| 5-token prefill, GPU | 175 ms |
-| 12-token decode | 1799 ms (≈ 6.7 token/s) |
-| Greedy tokens, 12 tokens | Identical to host RTX and llama.cpp reference |
-| RT query count, RT mantissa | 7,476,014 after prefill; 28,424,027 after 12 tokens |
-
-The legacy 32-lane-assuming grouped attention and transmission-MLP shaders are not part of the verified Adreno path.
-
-## Source and packaging checks
-
-These commands match the repository CI and check syntax, entry points, and packaging:
-
-```powershell
-python -m pip install ".[compiler,dev]"
-python -m compileall -q ray_tracing
-rt-compile --help
-rt-build --help
-rt-chat --help
-python -m build
-```
-
-Use the command above to reproduce hardware inference. Source and packaging checks do not validate GPU numerics or generation quality.
+1. Record the revision, device, driver, power and clock conditions, model digest, build fingerprint, operator set, workspace, cache policy and actual dispatch. List unavailable backends.
+2. Separate compilation, initialization, prefill and decode. Disable reply replay and fix context and generation lengths. After warmup, randomize paired trials on matched inputs. Predefine the sample count and stopping rule. Keep every raw sample.
+3. Collect counters separately and use per-stage deltas. `geometric_leaf_hits` is included in `arithmetic_queries`. Ray counts do not establish RT Core time. Report unit utilization only when supported by hardware counters.
+4. Report median and P95 latencies, paired differences with 95% confidence intervals, sample sizes and interval methods. Separate device, model, shape and fallback groups. Publish input manifests, raw records, failures and analysis scripts before updating the paper.

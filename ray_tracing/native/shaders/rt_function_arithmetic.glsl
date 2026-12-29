@@ -73,9 +73,12 @@ float rtScale(float value, int shift) {
 }
 
 void rtCountArithmeticQuery() {
+#ifdef RT_MATH_COUNTER
+    if ((cfg.debug & 0x80000000u) == 0u) return;
+#endif
 #ifdef RT_FUNCTION_LOCAL_COUNTER
 #ifdef RT_FUNCTION_DISABLE_COUNTER
-    if ((cfg.debug & 0x80000000u) == 0u && (operation < 9u || operation > 10u)) return;
+    if ((cfg.debug & 0x80000000u) == 0u) return;
 #endif
     rtLocalQueries++;
 #else
@@ -89,8 +92,10 @@ float rtIntersection(uint operatorId, vec3 origin, vec3 direction) {
     rayQueryEXT query;
     rayQueryInitializeEXT(query, arithmeticAS, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
                           1u << operatorId, origin, 0.0, direction, 8.0);
-    while (rayQueryProceedEXT(query)) {
-    }
+    // Arithmetic acceleration structures contain only opaque triangles.
+    // No candidate can be reported to the shader. One proceed completes
+    // traversal, including a miss. History enumeration is separate.
+    rayQueryProceedEXT(query);
     if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
         rtError(128u << operatorId);
         return rtInvalid(1u);
@@ -131,6 +136,16 @@ float rtAdd(float left, float right) {
             uint delta = largerBits - smallerBits;
             int shift = int((largerBits >> 23u) & 0xffu) - 127 - 23 + commonExponent;
             return uintBitsToFloat(floatBitsToUint(rtScale(float(delta), shift)) | ((leftLarger ? leftBits : rightBits) & RT_SIGN));
+        }
+        // Opposite signs can also cancel across a power of two. For example
+        // 1 - nextDown(1) puts the ray only 2^-24 from the plane. In the
+        // adjacent exponent bin, align the significands on the smaller grid.
+        // When larger <= 2*smaller the difference fits exactly in 24 bits.
+        if ((smallerBits >> 23u) == 126u && larger <= 2.0 * smaller) {
+            uint hi = (largerBits & 0x7fffffu) | 0x800000u;
+            uint lo = (smallerBits & 0x7fffffu) | 0x800000u;
+            float difference = rtScale(float(2u * hi - lo), commonExponent - 24);
+            return uintBitsToFloat(floatBitsToUint(difference) | ((leftLarger ? leftBits : rightBits) & RT_SIGN));
         }
         distance = rtIntersection(0u, vec3(0.0, larger, smaller), vec3(0.0, 0.0, 1.0));
         if(!rtFinite(distance)) {
@@ -281,7 +296,9 @@ float rtExp(float value) {
     float binaryArgument = rtDivide(rtMagnitude(value), 0.6931471805599453);
     if ((floatBitsToUint(binaryArgument) & RT_MAGNITUDE) >= RT_INFINITY) return binaryArgument;
     uint whole = uint(binaryArgument);
-    float fraction = rtSubtract(binaryArgument, float(whole));
+    // A nonzero floor has the same exponent as the positive argument.
+    // Their difference is exact (Sterbenz). Keep a tiny argument unchanged.
+    float fraction = whole == 0u ? binaryArgument : binaryArgument - float(whole);
     if ((floatBitsToUint(fraction) & RT_MAGNITUDE) > 0x3f800000u) return rtInvalid(16u);
     float chartInput = negative ? rtNegate(rtMagnitude(fraction)) : rtMagnitude(fraction);
     float interpolated = rtIntersection(2u, vec3(chartInput, 0.0, 0.0), vec3(0.0, 0.0, 1.0));
@@ -289,13 +306,52 @@ float rtExp(float value) {
 }
 
 float rtSigmoid(float value) {
-    if ((floatBitsToUint(value) & RT_SIGN) == 0u)
-        return rtDivide(1.0, rtAdd(1.0, rtExp(rtNegate(value))));
-    float energy = rtExp(value);
-    return rtDivide(energy, rtAdd(1.0, energy));
+    float energy = rtExp(rtNegate(rtMagnitude(value)));
+    float numerator = (floatBitsToUint(value) & RT_SIGN) == 0u ? 1.0 : energy;
+    return rtDivide(numerator, rtAdd(1.0, energy));
 }
 
+#if RT_FUSION
+// Extruded graph z=f(x), 0<=y<=L. The hit gives t=f(x)/denominator
+// and y/L=t*mantissa/(4L). The two triangles use complementary edges.
+vec2 rtChartHit(uint field, float x, float mantissa, float denominator) {
+    rtCountArithmeticQuery();
+    rayQueryEXT ray;
+    rayQueryInitializeEXT(ray, arithmeticAS, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                          1u << field, vec3(x, 0.0, 0.0), 0.0,
+                          vec3(0.0, mantissa * 0.25, denominator), RT_SWIGLU_LIMIT);
+    rayQueryProceedEXT(ray);
+    if (rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionTriangleEXT)
+        return vec2(rtInvalid(1u | (128u << field)));
+    vec2 uv = rayQueryGetIntersectionBarycentricsEXT(ray, true);
+    uint side = rayQueryGetIntersectionPrimitiveIndexEXT(ray, true) & 1u;
+    float y = side == 0u ? uv.y : uv.x + uv.y;
+    float t = rayQueryGetIntersectionTEXT(ray, true);
+    if (!(y > 0.0 && y <= 1.0 && t > 0.0 && t <= RT_SWIGLU_LIMIT)) return vec2(rtInvalid(4u));
+    return vec2(t, y);
+}
+#endif
+
 float rtSwiGLU(float gate, float up) {
+#if RT_SHADER_TENSOR && defined(RT_FUNCTION_PUBLISH_ERROR)
+    return (gate * detectorSigmoid(gate)) * up;
+#else
+#if RT_FUSION
+    // The ray hits z = |SiLU(g)| at t = z. With up = +/- m * 2^e,
+    // y = t*m/4, so the normalized y barycentric times 2^(e+6)
+    // gives the magnitude of the whole product, including up.
+    uint g = floatBitsToUint(gate), b = floatBitsToUint(up);
+    uint mag = g & RT_MAGNITUDE, scale = b & RT_MAGNITUDE;
+    // Keep the scalar route for tiny gates, tails and exceptional exponents.
+    if (mag >= 0x35800000u && mag < floatBitsToUint(RT_SWIGLU_LIMIT) &&
+        scale >= 0x0d800000u && scale < 0x7c000000u) {
+        float mantissa = uintBitsToFloat(0x3f800000u | (scale & 0x7fffffu));
+        float y = rtChartHit(RT_SWIGLU_FIELD, gate, mantissa, 1.0).y;
+        float product = rtScale(y, int(scale >> 23u) - 127 + 6);
+        return uintBitsToFloat(floatBitsToUint(product) ^ ((g ^ b) & RT_SIGN));
+    }
+#endif
     return rtMultiply(rtMultiply(gate, rtSigmoid(gate)), up);
+#endif
 }
 

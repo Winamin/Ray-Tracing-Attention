@@ -13,6 +13,16 @@ uint geometryCoefficientByte(uint kind,uint at) {
 float geometryCoefficientHalf(uint kind,uint at) {
     return unpackHalf2x16(geometryCoefficientWord(kind,at&~3u)>>((at%4u)*8u)).x;
 }
+// Within a Q6_K block, only this integer factor varies by channel.
+// The FP16 block multiplier at byte 208 is shared by all 256 values.
+float geometryQ6Factor(uint kind, uint at, uint index) {
+    uint halfIndex = index / 128u, local = index % 128u;
+    uint low = (geometryCoefficientByte(kind, at + halfIndex * 64u + local % 64u) >> ((local / 64u) * 4u)) & 15u;
+    uint high = (geometryCoefficientByte(kind, at + 128u + halfIndex * 32u + local % 32u) >> ((local / 32u) * 2u)) & 3u;
+    int scale = bitfieldExtract(int(geometryCoefficientByte(kind, at + 192u + index / 16u)), 0, 8);
+    return float(scale * (int(low | (high << 4u)) - 32));
+}
+
 float geometryGGUF(uint kind, uint at, uint type, uint index) {
     if (type == 0u) return uintBitsToFloat(geometryCoefficientWord(kind, at + index * 4u));
     if (type == 1u) return geometryCoefficientHalf(kind, at + index * 2u);
@@ -33,11 +43,7 @@ float geometryGGUF(uint kind, uint at, uint type, uint index) {
         vec2 block = unpackHalf2x16(geometryCoefficientWord(kind, at));
         return block.x * float(scaleMinimum.x * value) - block.y * float(scaleMinimum.y);
     }
-    uint halfIndex = index / 128u, local = index % 128u;
-    uint low = (geometryCoefficientByte(kind, at + halfIndex * 64u + local % 64u) >> ((local / 64u) * 4u)) & 15u;
-    uint high = (geometryCoefficientByte(kind, at + 128u + halfIndex * 32u + local % 32u) >> ((local / 32u) * 2u)) & 3u;
-    int scale = bitfieldExtract(int(geometryCoefficientByte(kind, at + 192u + index / 16u)), 0, 8);
-    return geometryCoefficientHalf(kind, at + 208u) * float(scale * (int(low | (high << 4u)) - 32));
+    return geometryCoefficientHalf(kind, at + 208u) * geometryQ6Factor(kind, at, index);
 }
 
 float geometryWeight(uint kind, uint offset, uint metadata, uint row, uint columns, uint axis) {

@@ -8,7 +8,7 @@ void allocatePrefillDecodedHistory(){
     e.release(prefillDecodedData);e.release(prefillDecodedMeta);
     prefillDecodedEpoch=0u;
     if(!MODEL_FULL||!MODEL_GQA||RT_ATTENTION_HEAD_DIM<64u||
-       attentionBackend!=0u||!wideCooperative||!e.cooperativeMatrix2||
+       (attentionBackend!=0u && !RT_SHADER_TENSOR)||!wideCooperative||!e.cooperativeMatrix2||
        !e.supportsWorkgroup(256u,uint64_t(64u)*RT_ATTENTION_HEAD_DIM*2u))return;
     VkPhysicalDeviceProperties properties{};vkGetPhysicalDeviceProperties(e.physical,&properties);
     uint64_t blocks=(uint64_t(capacity)+127u)/128u;
@@ -24,7 +24,7 @@ uint32_t recordPrefillDecodedHistory(VkCommandBuffer c,ResidentConfig cfg,VkDesc
     // The immediate producer/consumer pair never crosses a source update,
     // layer, command segment or snapshot. Every use has a new generation.
     if(!prefillDecodedData||!prefillDecodedMeta||!prefillDecodePipeline||!prefillScratchAttention||
-       attentionBackend!=0u||cfg.rows<8u||
+       (attentionBackend!=0u && !RT_SHADER_TENSOR)||cfg.rows<8u||
        cfg.mode>2u||prefillDecodedEpoch==UINT32_MAX)return 0u;
     uint64_t final=cfg.mode==0u?uint64_t(cfg.rows)-1u:
         cfg.mode==1u?uint64_t(cfg.position):uint64_t(cfg.position)+cfg.rows-1u;
@@ -41,7 +41,7 @@ uint32_t recordPrefillDecodedHistory(VkCommandBuffer c,ResidentConfig cfg,VkDesc
     bindCompute(c,prefillDecodePipeline,selected);
     vkCmdPushConstants(c,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(cfg),&cfg);
     vkCmdDispatch(c,activeBlocks,MODEL_GQA/RT_ATTENTION_HEAD_DIM,1u);
-    // Publishes all FP16 work and provenance after real RT hits, before the
+    // Publish the FP16 work and validated slot provenance before the
     // sole paired matrix consumer. No source writes exist between these calls.
     sync(c);
     return epoch;

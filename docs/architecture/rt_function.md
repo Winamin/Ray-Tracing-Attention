@@ -1,107 +1,113 @@
-# rt_function：几何运算与执行路径
+# rt_function 的几何运算与执行路径
 
-[Adreno 750 适配](adreno750.md) · [测试与实测](../../TESTING.zh-CN.md) · [论文 PDF](../paper/Ray%20Tracing%20Attention.pdf)
+[Adreno 750 适配](adreno750.md) · [实验设计](../../TESTING.zh-CN.md) · [注意力论文](../paper/RT注意力机制.pdf) · [综合稿存档](../paper/archive/2026-12-27/Ray%20Tracing%20Attention.pdf)
 
-`rt_function` 让 Vulkan 的射线求交直接参与大模型推理。RT Core 负责遍历 BVH，返回命中距离、重心坐标和图元身份；Shader 把 FP32 操作数编码成射线，维护乘积表与等价类，并在命中返回后完成查表、核验和 FP32 累加。它覆盖 Attention 的投影与 QK、softmax、完整 V 聚合，MLP 的 SwiGLU，以及 LM Head 的词表读出。运行时用 `rt-chat --backend rt_function` 选择这条路径。
+`rt-chat --backend rt_function` 选择几何 Attention 和 MLP，并启用相应的词表读出。Vulkan 的 ray query 提供命中距离 `t`、两个重心坐标 `u,v` 和图元身份。Shader 负责拆位、选路、调度、同步、查表以及部分浮点运算。默认保留原有嵌入、归一化、旋转与递推算法。`--rt-ops` 可以为这些阶段选择求交原语，历史打包仍由着色器完成。
 
-## 架构总览
+## 路径选择
 
-```mermaid
-%%{init: {'theme': 'neutral'}}%%
-flowchart LR
-    state[状态与归一化] --> proj[NVFP4 投影]
-    proj --> attn[Attention]
-    attn --> out[输出投影与残差]
-    out --> mlp[MLP]
-    mlp --> next[下一层 / 最终归一化]
-    next --> head[LM Head]
-    head --> token[选中 token]
-    token -->|输入选中 token| state
-    rt[RT 算术空间] -.-> proj
-    rt -.-> attn
-    rt -.-> out
-    rt -.-> mlp
-    rt -.-> head
-```
+`--mantissa` 控制乘积及分块 NVFP4 投影的实现。`--rt-fusion` 控制算术融合。两项共同决定投影路径，无需重写模型资产。
 
-实线是模型状态与计算的主路径，虚线表示各阶段共享同一套常驻算术空间。Attention 与 MLP 的投影、QK/softmax/PV、SwiGLU 和词表读出都调用这套空间；词嵌入、RMSNorm、Q/K 归一化、RoPE、历史打包以及递推层状态更新仍沿用源路径。
+| 配置 | 分块 NVFP4 投影 | Attention 和 MLP |
+|---|---|---|
+| `--mantissa shader`，默认 | Shader 乘积表，满足条件时成对解包 E2M1 | 仍使用几何算术 |
+| `--mantissa rt --no-shader-fp16 --rt-fusion hybrid` | RT Hybrid 共享三倍尾数表，Shader 在 FP32 中归约 | Shader 计算能量，保留几何门控和 SwiGLU |
+| `--mantissa rt --no-shader-fp16` 配合 `off` 或 `ray` | 默认直接系数平面树 | 其他系数使用尾数三角形 |
+| `--mantissa rt --shader-fp16` | 尾数三角形乘积表，组内 FP16 累加 | 不启用系数平面树 |
+
+| `--rt-fusion` | SwiGLU 与输出门 | Attention 概率与 V | 投影残差 |
+|---|---|---|---|
+| `off`，默认 | 标量 RT 原语 | 复用每个位置的概率倒数，按因果顺序累加 | RT |
+| `ray` | 主区间各一次求交 | 一次命中同时取得能量和带块尺度的能量，分组累加 | RT |
+| `hybrid` | 主区间各一次求交 | Shader 计算能量和块尺度乘积，分组累加 | 两种尾数模式均使用范围安全的 Shader FP32 加法 |
+
+`off` 保留原数值顺序。两种融合模式改变舍入点，输出 token 可能分叉。在直接求交树中，`ray` 启用三输出叶平面和双通道求和。下面的条件均指使用对应模型格式、设备限制允许的路径。
 
 ## 常驻算术空间
 
-常驻 worker 初始化时建立一个 TLAS，下面连接五个固定三角形 BLAS，所有层、注意力头和 token 共用同一份；构建期间的 scratch 在完成后释放。五个场各自承担一类运算：
+[几何构建](../../ray_tracing/native/src/rt_function_arithmetic.hpp)和[原语](../../ray_tracing/native/shaders/rt_function_arithmetic.glsl)共享一个算术 TLAS。每个实例占射线掩码的一位，`off`、`ray`、`hybrid` 分别有 5、8、7 个实例。系数平面树有单独的 TLAS 组。几何随 worker 建立，各层和 token 复用。
 
-- 斜率面 `z = y` 负责加减和除法：对齐尾数后，同号相加、异号相减都落在该平面上，除法直接在平面上求 `t = a / b`。
-- 单位面 `z = 1` 用来求倒数 `1 / b`，和斜率面配合完成乘法 `a / (1 / b)`。
-- 指数带由 4096 段 `z = 2^x, x ∈ [-1, 1]` 的三角带拼成，给出 `rtExp` 的线性插值。
-- 比较面是 `z = x` 与 `z = y` 两个平面，利用最近命中返回最小或最大值，用于 softmax 参考值和规模选择。
-- 尾数三角形是一个直角三角形，直角边 `L = 32 / 3`，一次命中返回三个尾数的 `3m` 倍数。
+- 斜率面和单位面做尾数加减、除法及倒数。标量指数对二进制指数做范围缩减，在 4096 段 `2^x` 折线上插值，再恢复指数。默认最大值由 `rtMaximumChoice` 按 IEEE 754 符号和幅度位比较。
+- 尾数三角形的直角边为 `L=32/3`。从 `(m1,m2,−m0)` 沿 `(0,0,L)` 发射，得到 `32(t,u,v)=3(m0,m1,m2)`。RT Hybrid 将归一化尾数写成 `(64h+l)·2^-24`，只让高部 `h·2^-18` 参与求交。Shader 将读数舍入到 `2^-18` 网格并补回 `3l·2^-24`，保留每三列一次查询的分工。`--mantissa shader` 对同一操作直接相乘。
+- 融合时，原比较面所在的槽位用于双通道求和，另建 SwiGLU 与 sigmoid 曲面。`ray` 还建立负区间指数曲面。
+- 未命中、无效系数平面或异常结果通过状态缓冲区上报。极端指数根据原语走标量路径或精确整数累加。每个场的校验以其实际使用的返回量为准。
 
-每个场对应一个 instance，shader 会核对 instanceCustomIndex 与 primitive index。没有命中或索引越界时，错误会写入状态缓冲区，而不是悄悄返回一个看似合理的结果。
+## 分块 NVFP4 投影
 
-## 数值原语
+[主机调度](../../ray_tracing/native/src/resident_rt_function_runtime.inl)为注意力输入、输出、MLP gate/up、down 和 LM Head 分配工作区。同一输入的投影共享建表或分类结果。LM Head 只处理最后一个输入位置。非分块格式走通用系数解码，`rtDotPair` 把系数有效数字舍入至 8 位并拆为四个四进制数字。
 
-FP32 的符号、尾数和二进制指数由 shader 用整数位操作拆开，并归一化到局部有限区间。各原语把尾数送进几何场，取回 `t` 后再用整数指数缩放恢复 FP32；加减、乘除和指数插值不依赖 shader 浮点乘加作为数值后备。指数带和三角形求交本身带有 FP32 近似误差，因此结果不承诺与源模型或原生 `exp` 逐位一致。
+### Shader 投影
 
-乘法先生成可复用的倒数乘数，再用斜率面相乘；除法直接求尾数商。`rtSigmoid` 和 `rtSwiGLU` 用这些原语组合，没有把 shader 的 `exp`/`pow` 当作数值后备。
+[投影 shader](../../ray_tracing/native/shaders/resident_rt_function_nvfp4.comp)每 128 列保留一个 FP32 部分和。每组 16 个 E2M1 权重共用一个 UE4M3 尺度。幅度表为 `(0,x/2,x,3x/2,2x,3x,4x,6x)`。单 token 路径可在共享内存按 17 字步幅展开带符号的 16 个码。多 token 路径共享紧凑的 `(x,3x)` 输入表，有 2、4、8 token 的专用管线。
 
-尾数三角形是 NVFP4 与通用点积的共同入口。对三个归一化尾数 `m0, m1, m2 ∈ [1/2, 1)`，射线从 `(m1, m2, -m0)` 沿 `(0, 0, L)` 发射，命中时：
+优化开启、行对齐且工作区充足时，Q/K/门/V 共用一次投影调度。MLP 的 gate/up 一起投影，同一线程归约两个通道后直接计算 SwiGLU。单 token Shader FP32 解码把输入准备并入投影。在支持该路径的 NVIDIA 设备上，融合模式可将 E2M1 的幅度和符号位分别左移 9 位和 12 位，组成两个 binary16 编码。解包后乘以预先放大 `2^14` 的输入，用 FP32 对乘积舍入并累加。这里 `0.5` 对应 binary16 次正规编码，其他设备保留原查表路径。
+
+FP16 选项只在组内使用半精度，之后转为 FP32。过小、过大的输入或 FP16 下 `|x|≥8192` 的块触发范围检查。必要时按 `2^-159` 为单位，用 11 个 32 位字精确累加整行，再舍入。`hybrid` 的残差在两个数都很小时先整体放大 `2^32`，避免设备把次正规数冲为零。
+
+### 完整 RT 树
+
+[系数平面](../../ray_tracing/native/src/rt_pair_planes.hpp)用 128 组 TLAS，每组 8 个掩码，共 1024 个实例。[叶节点](../../ray_tracing/native/shaders/rt_pair_leaves.glsl)使用 E2M1 码对、相对符号和归一化的 UE4M3 尾数。整体符号与尺度的二次幂在读取时恢复。`off` 的每个输入对有 1024 个缓存槽。
+
+融合模式的两倍 E2M1 幅度为 `0,1,2,3,4,6,8,12`。抽出两个幅度共有的二次幂，非零对中至少有一项变成 1 或 3。8 种尺度尾数一共可寻址 448 个槽，按 512 槽对齐。固定尺度尾数下，16 个倾斜平面给出 48 个双非零系数组合，另两个水平面给出四个单项及其符号变体。每对输入的建表基础作业数为 `8×(16+2)=144`。全零输入可跳过射线，接近抵消会增加重查。
+
+取归一化后的非负输入 `X,Y`。设矩阵 `M` 两行是 `(a,b)` 和 `(c,d)`，系数已包含尺度尾数。三角形起点为原点，另两点的水平坐标是 `64 M⁻¹` 的两列，分别选取正负号覆盖四个象限。顶点高度服从 `z=eX+fY`，其中 `e,f` 为正。从 `(X,Y,0)` 沿正 z 轴发射，得到
 
 ```text
-t = m0 / L,   u = m1 / L,   v = m2 / L
-32 (t, u, v) = 3 (m0, m1, m2)       (L = 32 / 3)
+64u = |aX+bY|       64v = |cX+dY|       t = eX+fY
 ```
 
-`rtMantissaTriple()` 由编译期开关选择：`--mantissa shader`（默认）返回 `3.0 * vec3(m0, m1, m2)`，不发射射线；`--mantissa rt` 使用尾数三角形求交。
+图元编号恢复前两个量的符号。三个输出共享两个连续输入。一次命中可供三个不同权重组合使用，不能据此推导一次可求三个任意高维点积。接近差值零线时，[标量平面](../../ray_tracing/native/shaders/rt_pair_planes.glsl)沿零线在 Q27 格点平移后重查，避免相减丢失有效位。直接发射和缓存按同一组平面求值。
 
-## NVFP4 投影
+[归约](../../ray_tracing/native/shaders/resident_rt_plane_tree.glsl)把 256 列分成 128 个叶。完整缓存块的每线程先归约 8 个相邻叶，128 线程一组，再用共享内存合并子树。每组处理 8 个标量通道或 16 个融合通道。融合时 [rtSumTwo](../../ray_tracing/native/shaders/rt_two_sums.glsl) 让两个独立加法共用一次命中。将两对操作数分别按指数对齐，从 `(a0,a1,−1)` 沿 `(b0,b1,1)` 发射，`z=0` 时 `t=1`，两个重心坐标各给出一组和，最后恢复符号和指数。精确抵消及零项有专门处理。
 
-E2M1 权重有 8 个非负幅度，输入为 `x` 时乘积表为 `T(x) = (0, x/2, x, 3x/2, 2x, 3x, 4x, 6x)`，其中 `3x` 来自 `rtMantissaTriple`。`buildTable` 每次处理三个坐标：把输入归一化到尾数并记录指数，调用一次 `rtMantissaTriple`，然后恢复符号和指数写入表的八个位置。表按列块存放；同一输入的多行权重和同输入投影共享一张表：Q/K/V 与输出门共用归一化输入，MLP 的 gate/up 共用一张、down 为激活另建一张，LM Head 为最后一个 token 建词表投影表。
+启用优化且共享输入的总输出行数大于基础建表作业数时，可缓存交点。`off` 每输入列每行需要 2048 字节，融合时为 1024 字节。路由缓冲区限额 64 MiB，并受设备存储范围约束。工作区不足会缩小批次，单行仍放不下时改用直接射线。范围过宽的行走精确整数路径。该缓存只在当前输入批次内有效。
 
-每个输出行以 128 列为单位保留 FP32 部分和，最后做行归约；每组 16 个权重的部分和再乘以 UE4M3 组尺度。默认路径用 FP32 做组内累加；`--shader-fp16` 改为用 `float16_t`/`f16vec` 累加，组结束时转回 FP32 再与尺度做 fma。因为 FP16 表项要容纳 `6|v|`，幅度达到 8192 的列块会回退到安全的 FP32 路径。不满足普通指数范围的列块（例如 `|x| < 2^-125` 或 `|x| >= 2^108`）也会标记为 wide tile 并改走定点重算。
+### Cached RT Tree（注意力论文第 7–8 节）
 
-多 token 投影有 batch 2、4、8 三个专用版本，让不同数量的 token 共享同一张表，由运行时的形状选择决定使用哪一个。通用系数则走 `rtDotPair`：它把权重的 24 位有效数字舍入到 8 位，拆成四位 base-4 数字，每个数字从 `{0, m, 2m, 3m}` 中选取，再由 `rtDigitProduct` 汇合。
+启用时使用 `--mantissa rt --rt-fusion ray --rt-tree cached --no-shader-fp16 --optimize`。几何残差加法遇到跨相邻指数的异号近相消时，在较小数的有效数网格上直接计算整数差 `2H−L`，避免距离极短的未命中。
 
-## 一次前向里的路径
+`--rt-tree cached` 启动时用 16 次求交生成 64 个 6 位数字乘积（256 字节），逐项校验后供投影和符合条件的 QK 路径复用。投影以 16 列为一组，按轴生成 E2M1 幅度倍数，量化后用原生整数加法组合为每输入对 128 项。输出通道按 NVFP4 码读取这些叶子并在寄存器中做整数归约，组尺度与跨组归约使用 FP32 指令。符合形状及数值范围的投影叶子无需在线求交。异常范围、形状限制与工作区不足仍由各自的回退路径处理。
 
-### Attention
+### 几何叶缓存
 
-源路径先完成 RMSNorm、Q/K 归一化、RoPE、历史打包和递推状态更新，再把准备好的状态交给几何后端。Q/K/V 与输出门投影共享同一张 NVFP4 输入表，结果写入各自的常驻缓冲区。
+`--rt-tree geometric` 与 `cached` 共用启动数字表、逐轴定点化及每对 128 项的叶公式。两者都要求 `--mantissa rt --rt-fusion ray --no-shader-fp16 --optimize`。宽度须大于 256 且为 256 的倍数，每个参与投影的输出通道数为 32 的倍数，总通道数超过 144，并满足派发和存储限制。形状或工作区不合适时，`geometric` 按需与系数平面求交。极端范围的输入行沿用多字定点重算。
 
-历史写入后，key-index shader 按量化 K 包的精确内容建立等价类：类别目录与批内临时目录分别放在两个 BVH 中，候选还要经过逐字核验。默认的 `--optimize` 路径直接从环槽位枚举有效因果位置，不再发射历史微射线；关闭优化时才改走不可变历史 BLAS 的 16 位置微射线。QK 只对每个等价类的代表计算一次，再把分数广播回全部因果位置，所以完全相同的 K 包共享分数时仍保留所有位置的贡献。
+1. [着色器](../../ray_tracing/native/shaders/resident_rt_cached_tree.glsl)把有符号叶值写为 `L = 8192h + l`，其中 `0 ≤ l < 8192`。每个槽位写一个水平三角形，顶点缓冲区上限 64 MiB，另有设备限制。每行写完后，[运行时](../../ray_tracing/native/src/resident_rt_function_runtime.inl)同步并重建 BLAS 和 TLAS，所有使用该行的投影共用它们。
+2. [取值射线](../../ray_tracing/native/shaders/rt_geometric_leaves.glsl)命中后，`h = round(16384t) − 8192`，`l = round(16384u) − 1024`。图元号只作校验。每 16 列读取 8 个叶值，用 `rtSumTwo` 分别累加两段，最多再用 7 条射线。Shader 重组两段并恢复组尺度。
+3. 跨组与跨块合并前先对齐有效数，保留保护位、舍入位和粘滞位，复用双通道求交加法，最后舍入到 FP32。启用 `--query-stats` 后，`geometric_leaf_hits` 是成功读取的叶值数，已计入 `arithmetic_queries`。
 
-softmax 的参考值与最大值来自比较面，相减、指数和除法使用 RT 原语；分母的跨 lane 归约在 shader 中用共享内存 FP32 加法树完成，未来位置写零。V 聚合为每个输出坐标保留独立累加器，概率先准备成乘数再复用；可选的输出门用 `rtSigmoid`。输出投影和残差分别使用投影表和 `rtAdd`。
+关闭可选扩展时，QK 由 Shader 读取常驻数字表并归约，PV 由 Shader 分段累加。切换投影树不会自动启用这两项扩展。几何叶场景每行的构建与同步都增加开销。
 
-### MLP
+## 七项可选求交扩展
 
-gate 与 up 共享输入乘积表并写回同一组中间结果，`rtSwiGLU` 生成激活；down 为激活建立新表并加残差。NVFP4 权重直接查表；其他格式沿用通用系数解码与 `rtDotPair`。
+[英文图](../images/rt_operators.pdf) · [公式和误差条件](../paper/RT注意力机制.pdf#page=12) · [配置说明](../../CONFIGURATION.md#operator-selection)
 
-### LM Head
+`--rt-ops` 与 `RT_OPS` 接受 `none`、`all` 或以逗号分隔的算子名。要求优化开启、Attention 和 MLP 均使用 `rt_function`、融合模式为 `ray`。`qk` 另要求 `--mantissa rt`。编译器为每一项生成 `RT_OP_*` 分支。`/rt` 查看配置，`geometry_rt_operators` 记录编译的算子集。它不代表每次派发都会走对应路径。
 
-LM Head 在最后一个 token 上为词表建立投影表，逐行打分后用比较面做最大值选择，并列时保留较小的 token ID。回复缓存命中时直接推进已验证的路径，不重新计算投影；未命中时，选中的 token 会被送回原生 worker 准备下一状态。
+| 几何区域 | 消费者和计算 |
+|---|---|
+| 实例 1 的码对格点 | `embedding` 按词元访问普通 NVFP4 行主序或分块权重。将两个幅值码映射到 `(8+2i,2j)`，从 64 个静态三角形中选一个。命中后舍入 `32(u,v)` 再减偏置，Shader 恢复尺度和符号。其他格式走常规解码。 |
+| 实例 1 的比较平面 | `argmax` 选择词表分数有序字的首个不同半字，半格偏移后射向对角划分的单位正方形。图元 2 选右候选，图元 3 保留左候选。同分保留较小 ID，非有限值沿用原比较。 |
+| 实例 2 的逆根条带 | `norm` 先归约平方和。对正有限的 `r=m·4^k`，在 `1+m` 处查询步长为 1/1024 的逆平方根插值。工作组首线程修正一次后广播。 |
+| 实例 3 的双通道加法 | `rope` 的正余弦及乘积由 Shader 计算。`rtSumTwo` 合并两个旋转坐标。`qk` 在调用 `rtDotPair` 在线取得三倍尾数之后，成对归约代表分数，跳过两个位置都没有代表的情况。 |
+| 实例 3 的成对缩放与加法 | `pv` 在双平面路径中按位置和通道对累加，单平面沿用标量实现。`state` 处理两路控制投影、状态衰减、增量和加法，绕过可用的批量协作更新。卷积、子组点积归约和状态存取保留在 Shader。 |
 
-## 常驻优化与查询计数
+[成对缩放](../../ray_tracing/native/shaders/rt_extended_ops.glsl)与[双通道加法](../../ray_tracing/native/shaders/rt_two_sums.glsl)共享边长 4 的直角三角形。前者从 `(0,0,−a)` 沿 `(m0/4,m1/4,1)` 发射，读出 `16(u,v)=a(m0,m1)`。后者对齐加数后用射线原点和方向编码。次正规非零输入与超出安全指数范围的缩放走 Shader 乘法。零项与精确抵消可跳过射线。嵌入、归一化与旋转入口见 [resident_rt_math.glsl](../../ray_tracing/native/shaders/resident_rt_math.glsl)。
 
-默认的 `--optimize` 路径做三件事：历史直接枚举有效环槽位、词表场景延迟构建、省略逐查询计数。使用 `--no-optimize` 会恢复不可变历史 BLAS 与 16 位置微射线、立即构建词表场景，并始终记录查询计数。这个开关影响 shader 编译和构建缓存，因此切换后第一次启动会重新构建 worker。
+## Attention 和 MLP
 
-需要统计射线数时用 `--query-stats`。shader 先在 invocation 内累计，再经工作组共享树汇合，最后才更新全局计数器，避免每条射线竞争同一个原子。性能测量时应保持关闭；关闭优化时计数会始终开启。
+[模型 shader](../../ray_tracing/native/shaders/resident_rt_function_model.comp)按量化 K 包精确分组，核验命中内容后为每组计算一次 QK，再把分数广播到组内全部因果位置。相同 K 对应的不同 V 逐个保留。优化开启时直接枚举环形槽位，关闭时用覆盖 16 个位置的历史微射线。
 
-## 调试入口
+工作区足够时，softmax 先生成两平面数据，[PV 聚合](../../ray_tracing/native/shaders/resident_rt_values.glsl)随后读取。分配受限时保留标量实现。`off` 的第二平面保存概率乘法所需的倒数，16 个通道和 8 个位置并行求乘积，再按原顺序加。融合模式的工作组覆盖 8 对通道与 16 个位置，分段累加后合并。
 
-`RTFunctionRuntime` 不加载语言模型资产，直接验证同一套算术空间：
+对位置 `i`，设 `Eᵢ=exp(scoreᵢ−max)`，`Z=Σ Eᵢ`。若一个头落在单个 Q6_K 块内，把 `Vᵢⱼ` 写为块尺度 `dᵢ` 乘整数因子 `cᵢⱼ`。累积 `Nⱼ=Σ Eᵢ dᵢ cᵢⱼ`。`ray` 由一次指数曲面命中同时返回 `Eᵢ` 和 `Eᵢdᵢ`，后者可在最多 256 个通道间复用。头跨块时各通道保留自身尺度。`hybrid` 用 Shader 算这两个量。负尾部、零分差有单独分支。
 
-```python
-with RTFunctionRuntime() as runtime:
-    sums = runtime.arithmetic('sum', inputs)
-    probabilities = runtime.arithmetic('softmax', scores)
-    linear = runtime.arithmetic('matmul', inputs, weights)
-    mlp = runtime.mlp(inputs, gate_weights, up_weights, down_weights)
-    attention = runtime.attention(queries, keys, values)
-```
+有输出门时，在 `z=sigmoid(g)` 的曲面上，方向 `(0,m_N/4,m_Z)` 把分母并入命中距离。重心坐标经指数与符号恢复得到 `Nⱼ sigmoid(g)/Z`。无门时直接相除。诊断接口仍返回每个位置归一化的概率，未来位置为零。
 
-矩阵权重按 `[输出维度, 输入维度]` 提交；MLP 返回中间激活和输出，不加残差；Attention 接收单头 Q/K/V 并返回权重和输出，不自动添加因果 mask、RoPE、GQA 或输出 gate。返回值包含实际射线数、空间构建次数、常驻载荷、指数段数和 GPU 时间。原生入口为 `--rt-function-worker`。
+MLP 的激活为 `SiLU(g)·up`。以 `up=±m·2^e` 表示第二个输入，在宽度 16 的 `z=|SiLU(g)|` 曲面上从 `(g,0,0)` 沿 `(0,m/4,1)` 发射。由重心坐标恢复的 `y/16` 乘 `2^(e+6)` 即得乘积幅度。`2^-20≤|g|<16` 且 `2^-100≤|up|<2^121` 时只需一次查询，其他输入沿用标量实现。down 投影完成后再加残差。
 
-## 边界与精度
+## 测量与验证
 
-RT 提供求交结果；建表、命中核验、查表、同步和 FP32 部分和累加仍在 shader 执行，不能把整个模型描述成“全部算术都在 RT 上完成”。词嵌入、RMSNorm、Q/K 归一化、RoPE、历史打包与递推层更新没有迁移到几何路径。
-
-指数是 4096 段折线，通用点积把系数有效数舍入到 8 位，三角形求交本身也有 FP32 误差，因此不同后端、不同归约顺序不保证逐位一致。验证以固定输入对比和端到端 token 序列为准；NVIDIA 与 Adreno 750 的结果分别见[测试与实测](../../TESTING.zh-CN.md)和[Adreno 750 记录](adreno750.md)。
+- `--no-cache` 关闭状态和回复重放。Vulkan 管线缓存单独存放在对应构建目录，按驱动、设备、UUID 和文件校验值检查。不包含权重或对话。缺失、损坏或只读时允许重新创建管线。
+- `--query-stats` 启用实际发射计数。关闭优化时计数始终开启。时间与计数应分开采集，计数要扣除预填充。阶段计时也包含 Shader 编码、访存和同步。
+- [正确性检查](../../tests/test_rt_operators.py)覆盖选择规则和数值构造。后续比较的输入控制、精度口径和分阶段统计见[实验设计](../../TESTING.zh-CN.md)。

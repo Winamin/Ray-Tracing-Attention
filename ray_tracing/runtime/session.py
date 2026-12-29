@@ -2,7 +2,6 @@
 import argparse
 import json
 from pathlib import Path
-import statistics
 import time
 
 from tokenizers.decoders import DecodeStream
@@ -22,12 +21,11 @@ HELP = """直接输入文字开始聊天；/paste 输入多行，以 /end 结束
 /fx                     展开最近一轮性能和当前设备详情
 /status                 GPU、RT、速度、窗口与缓存状态
 /memory                 设备分配、历史树、光路包、工作区与缓存
-/rt                     当前 RT 配置和历史独立射线基准
+/rt                     查看当前 RT 配置、投影树和可选算子
 /profile on|off          分阶段 GPU 计时（on 时执行计算路径）
 /tokens N  /batch N      输出预算 / 每次 GPU 提交的 token 数
 /retry                  用相同前缀重新回答
 /continue [N]           从当前 GPU 终态继续生成
-/bench [N]              重放最近请求，逐轮统计普通 / 缓存速度
 /clear                  清空对话
 /system 文本            设置系统提示并开始新对话
 /save [路径] /load 路径  保存 / 载入会话（JSON）
@@ -209,6 +207,8 @@ class ChatSession:
                   "device_growth_bytes": self.resources["device_allocation_bytes"]-before["device_allocation_bytes"],
                   "gpu": self.monitor.snapshot(), "sampled_peaks": self.monitor.since(start),
                   "metadata": self.native.metadata}
+        if self.native.metadata.get('geometry_mantissa_backend') and self.native.metadata.get('rt_query_counters_enabled'):
+            report['geometry_statistics_cumulative'] = self.native.geometry_statistics()
         report['tree_growth'] = self.native.growth_events[growth_start:]
         report['history_output'] = history_output
         report['cache'] = {'nodes': result.get('cache_nodes', 0) if result else 0,
@@ -297,7 +297,8 @@ class ChatSession:
         if not data["gpu"]["available"]:
             rows.append("GPU 传感器：" + data["gpu"].get("reason", "无数据"))
         r = self.resources
-        rows.extend([f"RT 状态：{'硬件查询 + 命中回执' if self.native.metadata['routing'] == 'rt_full' else self.native.metadata['routing']}",
+        rt_status = '硬件查询 + 命中回执' if self.native.metadata['routing'] == 'rt_full' else self.native.metadata['routing']
+        rows.extend([f"RT 状态：{rt_status}",
                      f"Attention：{self.native.metadata['attention_backend']} · 历史分组 {self.native.metadata['attention_block']} · "
                      f"{'V 成员分发开启' if self.native.metadata.get('attention_v_members') else 'V 成员分发关闭' if self.native.metadata.get('attention_backend')=='grouped_rt_local' else '保留全部因果贡献'}",
                      f"MLP：{self.native.metadata['mlp_backend']} · prefill {self.native.metadata['mlp_prefill_compute']} · decode {self.native.metadata['mlp_decode_compute']} · 同批共享 {self.native.metadata['mlp_token_tile']} token",
@@ -310,8 +311,12 @@ class ChatSession:
         if self.native.metadata.get('geometry_mantissa_backend'):
             rows.append(
                 f"几何算术：尾数 {self.native.metadata['geometry_mantissa_backend']} · "
+                f"RT 融合 {self.native.metadata['geometry_fusion']} · "
                 f"Shader FP16 {'开' if self.native.metadata.get('shader_fp16') else '关'} · "
                 f"查询计数 {'开' if self.native.metadata.get('rt_query_counters_enabled') else '关'}")
+            ops = ", ".join(self.native.metadata.get("geometry_rt_operators", [])) or "none"
+            tree = self.native.metadata.get("geometry_tree") or "未使用"
+            rows.append(f"投影树 {tree} · RT 扩展 {ops}")
         self.console.panel("Ray Tracing Attention 状态", rows)
         if self.last:
             last = self.last
@@ -352,26 +357,6 @@ class ChatSession:
                     if key in ('lens_history_trace', 'vocabulary_rt', 'bvh_update')])
         return data
 
-    def benchmark(self, count=3):
-        if self.last_context is None:
-            raise ValueError("先输入一条消息，再运行 /bench。")
-        original_ids = self.last['generated_ids'] if self.last else None
-        reports = [self.retry() for _ in range(count)]
-        data = {"runs": count, "token_outputs_equal": all(
-            r["generated_ids"] == original_ids for r in reports),
-            "median_request_tps": statistics.median(r["speed"]["request_tps"] for r in reports),
-            "compute_runs": sum(r["compute_tokens"] > 0 for r in reports),
-            "cached_runs": sum(r["cached_tokens"] > 0 for r in reports)}
-        self.log.write("benchmark", **data)
-        if self.args.jsonl:
-            self.console.event("benchmark", **data)
-        elif self.args.json:
-            print(json.dumps({"benchmark": data}, ensure_ascii=False), flush=True)
-        else:
-            self.console.panel("重放统计", [f"{count} 轮 · 输出一致 {data['token_outputs_equal']} · "
-                f"计算 {data['compute_runs']} 轮 / 缓存 {data['cached_runs']} 轮 · "
-                f"请求中位数 {data['median_request_tps']:.2f} t/s"])
-
     def command(self, text, default_session):
         command, _, arg = text.strip().partition(" ")
         arg = arg.strip()
@@ -407,8 +392,6 @@ class ChatSession:
             self.retry()
         elif command == "/continue":
             self.continue_reply(positive_int(arg) if arg else None)
-        elif command == "/bench":
-            self.benchmark(bounded_int(arg, 1, 100) if arg else 3)
         elif command == "/save":
             path = self.save(arg.strip('"') if arg else default_session)
             self.console.panel("会话已保存", [path])

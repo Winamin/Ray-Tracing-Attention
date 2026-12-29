@@ -7,10 +7,24 @@ import subprocess
 import tempfile
 import numpy as np
 
-from .settings import flag, mantissa_backend as mantissa_setting
+from .settings import BACKENDS, FUSION_MODES, RT_OPERATORS, rt_operators, flag, mantissa_backend as mantissa_setting
+from .rt_function_runtime import PAIR_PLANES
 
 class ResidentRuntime:
-    def __init__(self,asset,capacity=300,cache=True,routing="rt_full",aperture=.08,word_tile=32,feature_tile=8,readout_unroll=1,readout_words=4,prefill_batch=512,matrix_rows=8,attention_backend="standard",attention_block=128,attention_stats=False,mlp_backend="standard",attention_v_members=False):
+    def __init__(self,asset,capacity=300,cache=True,routing="rt_full",aperture=.08,word_tile=32,feature_tile=8,readout_unroll=1,readout_words=4,prefill_batch=512,matrix_rows=8,attention_backend=None,attention_block=128,attention_stats=False,mlp_backend=None,attention_v_members=False,*,backend="standard",worker_override=None):
+        if backend not in BACKENDS:
+            raise ValueError(f'Unknown backend {backend!r}; expected one of {BACKENDS}')
+        shader_tensor = backend == 'shader_tensor'
+        if shader_tensor and (attention_backend is not None or mlp_backend is not None):
+            raise ValueError('shader_tensor selects both attention and MLP')
+        default_side = 'rt_function' if shader_tensor else backend
+        if attention_backend is None:
+            attention_backend = default_side
+        if mlp_backend is None:
+            mlp_backend = default_side
+        operators = rt_operators()
+        if operators and (backend != 'rt_function' or attention_backend != backend or mlp_backend != backend):
+            raise ValueError('--rt-ops requires rt_function for both attention and MLP')
         asset=Path(asset).resolve()
         from ..compiler.formats import HISTORY_MICRO_SEGMENT
         from ..compiler.partition import ensure_partition
@@ -38,8 +52,17 @@ class ResidentRuntime:
         self.prefill_batch=prefill_batch
         if matrix_rows not in (4,8,16):raise ValueError('Matrix row tile must be 4, 8 or 16')
         if routing!='rt_full':raise ValueError('The resident runtime uses full-contribution RT routing')
-        self.capacity=capacity;self.stderr=tempfile.TemporaryFile()
-        worker=build(spec)
+        self.capacity=capacity
+        worker=(Path(worker_override).resolve() if worker_override is not None
+                else build(spec,backend=backend))
+        if worker_override is not None:
+            # An externally selected binary must declare the requested operators.
+            header = worker.parent / 'rt_model_config.h'
+            defines = header.read_text(encoding='utf8').splitlines() if header.is_file() else []
+            enabled = tuple(op for op in RT_OPERATORS if f'#define RT_OP_{op.upper()} 1' in defines)
+            if enabled != operators:
+                raise ValueError('Worker and --rt-ops configuration mismatch')
+        self.stderr=tempfile.TemporaryFile()
         native=worker.parent
         options={'creationflags':subprocess.CREATE_NO_WINDOW} if os.name=='nt' else {}
         options['env']=dict(os.environ,RT_ATTENTION_BACKEND=attention_backend,RT_ATTENTION_BLOCK=str(attention_block),RT_ATTENTION_STATS=str(int(attention_stats)),RT_MLP_BACKEND=mlp_backend,RT_ATTENTION_V_MEMBERS=str(int(bool(attention_v_members))))
@@ -47,6 +70,8 @@ class ResidentRuntime:
         try:
             magic,depth,blocks,middle,mode=struct.unpack('<5I',self.read(20))
             if magic not in (0x52545239,0x5254523a):raise RuntimeError('Resident optical protocol mismatch')
+            if bool(mode & (1 << 29)) != shader_tensor:
+                raise RuntimeError('Worker Shader + Tensor Core configuration mismatch')
             if attention_backend in ('grouped_rt','grouped_rt_dense','grouped_rt_local','grouped_rt_tc','rt_function') and not mode&512:raise RuntimeError('Worker did not activate the requested RT attention')
             if attention_backend=='rt_function' and not mode&1048576:raise RuntimeError('Worker did not activate geometry attention')
             if mlp_backend=='rt_function' and not mode&524288:raise RuntimeError('Worker did not activate geometry MLP')
@@ -94,35 +119,100 @@ class ResidentRuntime:
         self.metadata['mlp_decode_compute']='subgroup' if mode&4096 else 'rt_transmission'
         self.metadata['mlp_token_tile']=256 if mode&4096 and mode&256 else matrix_rows
         if not mode&4096:self.metadata['mlp_material_receipts']='shared within token tile'
+        fusion = FUSION_MODES[(mode >> 25) & 3]
         if attention_backend=='rt_function':
-            self.metadata.update(attention_compute='RT history receipts / K packet grouping / triangle QK, geometric softmax and PV',
-                attention_rt_timing='history ray queries, QK, softmax, PV and shader operand encoding',
+            self.metadata['geometry_pv_product']={
+                'off':'scalar_rt', 'ray':'rt_energy_and_block_scale', 'hybrid':'shader_energy_and_block_scale'
+            }[fusion]
+            self.metadata['detector_accumulation_order']='original' if fusion=='off' else 'strided_pv'
+            self.metadata.update(attention_compute='K packet grouping / QK / ' + self.metadata['geometry_pv_product'],
+                attention_rt_timing='history, QK, softmax, PV and shader operand encoding',
                 detector_mode='geometry',detector_precision='fp32_triangle_intersections',
-                detector_history_policy='complete_causal_rt_micro_rays',attention_receipt_format='geometry_weights',
+                detector_history_policy='complete_causal_slots' if optimized else 'complete_causal_rt_micro_rays',
+                attention_receipt_format='geometry_weights',
                 attention_full_contribution=True,geometry_history_block=HISTORY_MICRO_SEGMENT,geometry_history_coordinates_per_ray=0,
                 attention_projection_compute='rt_function',attention_value_policy='full_quantized_history')
+        # Both NVFP4 paths allocate binding 56. The native plane flag tells
+        # whether it contains TLAS addresses or a table of input multiples.
+        pair_planes=PAIR_PLANES if mode & 16777216 else 0
+        nvfp4_tables=bool(mode & 2097152) and not pair_planes
         if mlp_backend=='rt_function':
-            self.metadata.update(mlp_compute='rt_function',mlp_activation='geometric_swiglu',
+            self.metadata.update(mlp_compute='rt_function',mlp_activation='geometric_swiglu' if fusion=='off' else 'one_hit_swiglu_with_scalar_tail',
                 mlp_prefill_compute='rt_function',mlp_decode_compute='rt_function',
-                mlp_material_receipts='shared input tables for tiled NVFP4 weights and radix-4 for other coefficients'
-                if mode&2097152 else 'radix-4 coefficient products')
+                mlp_material_receipts='pair planes for tiled NVFP4 weights and radix-4 for other coefficients'
+                if pair_planes else 'shared input tables for tiled NVFP4 weights and radix-4 for other coefficients'
+                if nvfp4_tables else 'radix-4 coefficient products')
         if attention_backend=='rt_function' or mlp_backend=='rt_function':
             self.metadata["geometry_mantissa_backend"]=mantissa_backend
+            self.metadata["geometry_fusion"]=fusion
+            self.metadata['geometry_nvfp4_unpack_pairs']=bool(mode & (1 << 27))
+            self.metadata['geometry_residual']='shader' if fusion=='hybrid' else 'rt'
+            self.metadata['geometry_qk_product']='shader_prepared_q' if fusion=='hybrid' or (
+                fusion=='ray' and mantissa_backend=='shader') else 'radix4'
+            self.metadata['geometry_nvfp4_inputs_per_hit']=3 if nvfp4_tables and mantissa_backend=='rt' else 0
+            self.metadata['geometry_paired_tree_sums']=bool(pair_planes and fusion!='off')
+            self.metadata['geometry_pair_codebook_bytes']=1024 if pair_planes and fusion=='ray' else 0
+            self.metadata['geometry_pair_factor']='exact_binary16' if pair_planes and fusion=='ray' else None
+            cached_tree=bool(mode & (1 << 28))
+            geometric_tree=bool(mode & (1 << 13))
+            self.metadata['geometry_tilted_leaves']=bool(pair_planes and fusion!='off' and not cached_tree)
+            self.metadata['geometry_tree']='geometric' if geometric_tree else 'cached' if cached_tree else 'direct' if pair_planes else None
+            self.metadata['geometry_tree_setup_queries']=16 if cached_tree else 0
+            self.metadata['geometry_tree_digit_bytes']=256 if cached_tree else 0
+            if cached_tree:
+                self.metadata.update(geometry_qk_product='rt_digit_radix4', geometry_qk_digit_bytes=256)
+            self.metadata['geometry_rt_operators'] = list(operators)
+            if 'qk' in operators:
+                self.metadata['geometry_qk_product'] = 'rt_pair_dot_and_sum'
+            if 'pv' in operators:
+                self.metadata['geometry_pv_product'] = 'rt_pair_scale_and_sum'
+            self.metadata['geometry_tree_group_bits']=30 if cached_tree else None
+            self.metadata['geometry_leaf_jobs_per_pair']=0 if cached_tree else (144 if fusion!='off' else PAIR_PLANES) if pair_planes and optimized else 0
+            self.metadata['geometry_leaf_cache_routes']=(128 if cached_tree else 512 if fusion!='off' else PAIR_PLANES) if pair_planes and optimized else 0
             self.metadata['shader_fp16']=shader_fp16
-            self.metadata.update(geometry_arithmetic='triangle_intersection_distance',
-                geometry_exponential='4096_segment_piecewise_linear',vocabulary_compute='rt_function',
-                geometry_dot_method='nvfp4_triangle_table' if mode&2097152 else 'triangle_mantissa_radix4',
-                geometry_nvfp4_tables=bool(mode&2097152),geometry_product_triangles=1,
-                geometry_pair_planes=0,geometry_pair_templates=0,geometry_pair_instances=0,
+            if pair_planes:
+                dot_method='nvfp4_geometric_leaf_cache' if geometric_tree else 'nvfp4_pair_planes'
+            elif nvfp4_tables:
+                dot_method='nvfp4_triangle_table' if mantissa_backend=='rt' else 'nvfp4_shader_table'
+            else:
+                dot_method='triangle_mantissa_radix4' if mantissa_backend=='rt' else 'shader_mantissa_radix4'
+            self.metadata.update(geometry_arithmetic='triangle_intersection_distance' if fusion=='off' else 'triangle_distance_and_barycentrics',
+                geometry_projection_accumulation='rt_split_integer_and_fp32_merge' if geometric_tree else 'native_int_tree_fp32_merge' if cached_tree else 'rt_intersection' if pair_planes else 'shader',
+                geometry_exponential={'off':'4096_segment_piecewise_linear','ray':'rt_exp_chart_with_scalar_tail',
+                                      'hybrid':'shader_attention_energy'}[fusion],vocabulary_compute='rt_function',
+                geometry_dot_method=dot_method,geometry_nvfp4_tiled=bool(nvfp4_tables or pair_planes),
+                geometry_nvfp4_tables=nvfp4_tables,geometry_product_triangles=int(mantissa_backend=='rt'),
+                geometry_pair_planes=pair_planes,geometry_pair_templates=pair_planes,geometry_pair_instances=pair_planes,
                 geometry_timing_scope='dispatch including shader encoding and RT queries',
-                geometry_source_operations='source RMSNorm, RoPE, history packing and recurrence')
-            if mantissa_backend == "shader":
-                self.metadata.update(geometry_dot_method="nvfp4_shader_table" if mode&2097152 else "shader_mantissa_radix4",
-                                     geometry_product_triangles=0)
+                geometry_source_operations=', '.join(label for op, label in (('norm','RMSNorm'),('rope','RoPE'),('state','recurrence'),('', 'history packing')) if op not in operators))
+        if shader_tensor:
+            self._shader_tensor_metadata(mode)
         self.metadata['source_model']=config.get('source_model')
         self.metadata['coordinate_partition']=config['coordinate_partition']
         self.position=0;self._attention_diagnostic_dirty=False
         self.growth_events=[]
+
+    def _shader_tensor_metadata(self, mode):
+        projection = bool(mode & (1 << 30))
+        attention = bool(mode & (1 << 31))
+        prefill = 'cooperative_matrix2' if projection else 'shader'
+        dot = 'nvfp4_shader_table' if self.metadata['geometry_nvfp4_tiled'] else 'shader_mantissa_radix4'
+        self.metadata.update(
+            backend='shader_tensor',tensor_projection_available=projection,tensor_attention_available=attention,
+            tensor_projection_min_rows=12 if projection else None,
+            tensor_attention_min_rows=96 if attention else None,
+            tensor_operands='row_scaled_fp16',tensor_accumulator='fp32',
+            prefill_compute=prefill,matrix_channel_tile=32 if projection else None,
+            matrix_token_tile='32/64/128' if projection else None,mlp_token_tile='shape_dependent',
+            mlp_activation='shader_swiglu',mlp_compute='full_matrix',mlp_prefill_compute=prefill,
+            mlp_decode_compute='shader',mlp_material_receipts='packed weights, full feature coverage',
+            geometry_arithmetic='shader',geometry_dot_method=dot,geometry_product_triangles=0,
+            geometry_nvfp4_inputs_per_hit=0,geometry_projection_accumulation='fp32',
+            geometry_qk_product='shader_prepared_q_or_cm2' if attention else 'shader_prepared_q',
+            attention_projection_compute=prefill,attention_compute='causal slots / cooperative prefill' if attention else 'causal slots / shader',
+            detector_mode='causal_slots',detector_precision='fp32_with_fp16_prefill' if attention else 'fp32',
+            detector_accumulation_order='online_or_strided_pv' if attention else 'strided_pv',
+            attention_rt_timing='combined QK, softmax and PV',vocabulary_compute='shader')
 
     def ensure_capacity(self,required):
         if not self.growable or required<=self.capacity:return
@@ -414,18 +504,6 @@ class ResidentRuntime:
         return dict(total={name:int(values[:,i].sum()) for i,name in enumerate(names)},
                     layers=[dict(layer=layer,**{name:int(value) for name,value in zip(names,row)}) for layer,row in zip(self.model_spec.full_layers,values)])
 
-    def geometry_bench(self, mode=0, threads=65536):
-        """Probe the product triangle with one hit per thread (0), 256 hits (1),
-        or 256 misses (2). Return the issued ray count, hit count and wall time."""
-        if self.metadata['attention_backend']!='rt_function' and self.metadata['mlp_backend']!='rt_function':
-            raise ValueError('Geometry benchmark requires rt_function')
-        if mode not in (0,1,2) or not 0 < threads <= 0xffffffff:
-            raise ValueError('Expected a geometry probe mode 0..2 and a positive uint32 thread count')
-        data=self.request(20,int(threads),debug=int(mode))
-        queries,hits=struct.unpack_from('<2Q',data,0)
-        wall=struct.unpack_from('<d',data,16)[0]
-        return dict(rays=int(queries),hits=int(hits),wall_ms=wall,threads=int(threads))
-
     def geometry_statistics(self):
         """Actual cumulative arithmetic/history queries and resident BVH payload."""
         if self.metadata['attention_backend']!='rt_function' and self.metadata['mlp_backend']!='rt_function':
@@ -434,6 +512,14 @@ class ResidentRuntime:
         result=dict(zip(('arithmetic_queries','history_micro_rays','space_bytes','score_workspace_bytes',
                          'exponential_segments','space_builds','score_stride','score_rows','error'),map(int,data)))
         result['query_counters_enabled']=self.metadata['rt_query_counters_enabled']
+        if self.metadata.get('geometry_tree')=='geometric':
+            if len(data) != 10:
+                raise RuntimeError('Geometric leaf statistics protocol mismatch')
+            result['geometric_leaf_hits']=int(data[9])
+        if self.metadata.get('backend')=='shader_tensor':
+            if len(data) != 11:
+                raise RuntimeError('Shader + Tensor Core statistics protocol mismatch')
+            result.update(zip(('tensor_projection_dispatches','tensor_attention_dispatches'),map(int,data[9:])))
         return result
 
     def resources(self):
@@ -456,6 +542,7 @@ class ResidentRuntime:
             'attention_class_split_submissions', 'attention_class_directory_bytes',
             'attention_class_descriptor_bytes', 'attention_class_value_bytes', 'attention_class_member_bytes',
             'attention_class_scratch_bytes', 'attention_class_count_readback_bytes', 'attention_class_representatives',
+            'reply_tree_publications', 'reply_tree_rebuilt_tiles', 'reply_tree_refitted_tiles', 'reply_tree_pending_nodes',
         )
         return dict(zip(names, map(int, np.frombuffer(self.request(8, 0), '<u8'))))
 

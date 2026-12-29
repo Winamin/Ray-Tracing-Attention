@@ -1,3 +1,12 @@
 include README.md LICENSE NOTICE THIRD_PARTY.md rt_chat.cmd rt_compile.cmd .gitignore
+include README.zh-CN.md TESTING.md TESTING.zh-CN.md COMPILER.md CONFIGURATION.md
+include docs/README.md docs/reference/file-map.md
+include docs/paper/README.md docs/paper/attention_sources.md docs/paper/nvfp4_sources.md docs/paper/implementation_map.json
+recursive-include tests test_*.py
+include docs/figures/README.md
+include docs/figures/research_figure_pipeline/generate_attention_trees.py
+include docs/figures/research_figure_pipeline/generate_rt_operators.py
+include docs/paper/*.tex docs/paper/*.zip
+include docs/architecture/rt_function.md docs/architecture/adreno750.md
 recursive-include docs *.png *.svg *.pdf
 recursive-include .github/workflows *.yml

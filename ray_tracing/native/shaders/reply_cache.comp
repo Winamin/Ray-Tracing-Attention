@@ -23,7 +23,10 @@ layout(std430, binding = 6) readonly buffer Addresses {
 layout(push_constant) uniform Query {
     uint operation, key[8], chart[2], position, count, first, index, previous;
 } cfg;
-const vec2 corners[6] = vec2[6](vec2(-1, -1), vec2(-1, 1), vec2(1, 1), vec2(-1, -1), vec2(1, 1), vec2(1, -1));
+// The chart point lies strictly inside a single triangle. Separate nearby
+// directions by a third coordinate while keeping all 8 words for validation.
+const vec2 corners[3] = vec2[3](vec2(-1, -1), vec2(0, 1), vec2(1, -1));
+float chartDepth(uint word) { return float(word & 65535u); }
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint key[8];
@@ -73,12 +76,12 @@ void main() {
             // Zero means no link; slot+1 also represents ring slot zero.
             if (lane == 23u)
                 nodes[at + 23u] = i + 1u < count ? (slot + 1u) % 65536u + 1u : 0u;
-            if (lane < 6u) {
+            if (lane < 3u) {
                 vec2 xy = direction + corners[lane] * .00005;
-                uint p = (slot * 6u + lane) * 3u;
+                uint p = (slot * 3u + lane) * 3u;
                 vertices[p] = xy.x;
                 vertices[p + 1u] = xy.y;
-                vertices[p + 2u] = 0;
+                vertices[p + 2u] = chartDepth(key[0]);
             }
             for (uint k = 0u; k < 8u; k++)
                 key[k] = addresses[next + k];
@@ -113,11 +116,11 @@ void main() {
             rayQueryEXT query;
             queries++;
             rayQueryInitializeEXT(query, cacheAS, gl_RayFlagsNoOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 255u,
-                                  vec3(direction, 1), 0, vec3(0, 0, -1), 2);
+                                  vec3(direction, chartDepth(key[0]) + 0.5), 0, vec3(0, 0, -1), 1);
             while (rayQueryProceedEXT(query))
                 if (rayQueryGetIntersectionTypeEXT(query, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
                     uint slot = rayQueryGetIntersectionInstanceCustomIndexEXT(query, false) * 256u +
-                                rayQueryGetIntersectionPrimitiveIndexEXT(query, false) / 2u,
+                                rayQueryGetIntersectionPrimitiveIndexEXT(query, false),
                          at = slot * 24u;
                     candidates++;
                     bool valid = nodes[at + 22u] == 1u && (parallel || nodes[at + 20u] == cfg.position + i);
@@ -134,7 +137,7 @@ void main() {
                 break;
             }
             leaf = rayQueryGetIntersectionInstanceCustomIndexEXT(query, true) * 256u +
-                   rayQueryGetIntersectionPrimitiveIndexEXT(query, true) / 2u;
+                   rayQueryGetIntersectionPrimitiveIndexEXT(query, true);
         }
         uint at = leaf * 24u, token = nodes[at + 21u];
         lastToken = token;

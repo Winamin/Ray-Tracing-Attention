@@ -3,8 +3,8 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 #include "resident_common.glsl"
-// Short-lived standard-prefill work only. Decode the immutable packed history
-// once per KV head after real RT receipt validation; no new history or BVH.
+// Decode each KV head once. Standard prefill validates RT receipts, while
+// tensor prefill uses the host-checked nonrotating prefix and slot ages.
 layout(std430, binding = 44) buffer PrefillDecoded {
     float16_t prefillDecoded[];
 };
@@ -28,8 +28,12 @@ void main() {
         uint history = first + lane;
         if (history < visible) {
             uint global = historyBase + history, age = slots[global].x, source = slots[global].y >> 2u;
-            bool receipt = age == history && age <= time && time - age < cfg.capacity &&
-                           hits[lastRow * (cfg.capacity + 1u) + 1u + time - age] == global;
+            bool receipt = age == history && age <= time && time - age < cfg.capacity;
+#if RT_SHADER_TENSOR
+            if (!receipt) atomicOr(control[3], 32u);
+#else
+            receipt = receipt && hits[lastRow * (cfg.capacity + 1u) + 1u + time - age] == global;
+#endif
             if (!receipt)
                 atomicAnd(tileReady, 0u);
             if (kvHead == 0u)

@@ -13,7 +13,7 @@ if __package__:
     from .formatting import mib, number, rate
     from .session import ChatSession, HELP, MAX_TOKENS
     from .prompt_encoder import LocalPromptEncoder
-    from .settings import default_model, LOCAL, configure_environment
+    from .settings import default_model, LOCAL, BACKENDS, RT_TREE_MODES, configure_environment, add_rt_operators
     from .resident_runtime import ResidentRuntime
     from .telemetry import EventLog, GpuMonitor
 else:
@@ -21,7 +21,7 @@ else:
     from formatting import mib, number, rate
     from session import ChatSession, HELP, MAX_TOKENS
     from prompt_encoder import LocalPromptEncoder
-    from settings import default_model, LOCAL, configure_environment
+    from settings import default_model, LOCAL, BACKENDS, RT_TREE_MODES, configure_environment, add_rt_operators
     from resident_runtime import ResidentRuntime
     from telemetry import EventLog, GpuMonitor
 
@@ -56,8 +56,8 @@ def parser():
                    help="Prefill 并行位置数；按绝对位置批量写入和查询 Tree")
     p.add_argument("--prefill-matrix-rows", type=int, choices=(4,8,16), default=8,
                    help="共享一组量化权重的 token 数")
-    p.add_argument("--backend", choices=("standard","rt_function"), default=argparse.SUPPRESS,
-                   help="快捷选择 Attention 与 MLP 后端：standard（默认）或 rt_function")
+    p.add_argument("--backend", choices=BACKENDS, default=argparse.SUPPRESS,
+                   help="选择 standard（默认）、rt_function 或 shader_tensor（移植自 llama.cpp 的 Vulkan 协作矩阵，可能改变输出）")
     p.add_argument("--attention-backend", choices=("standard","standard_fp32","grouped_rt","grouped_rt_dense","grouped_rt_local","grouped_rt_tc","rt_function"),
                    default=argparse.SUPPRESS, metavar="BACKEND",
                    help="Attention 算法（高级，覆盖 --backend）：standard、grouped_rt* 或 rt_function")
@@ -66,6 +66,11 @@ def parser():
                    help="MLP 算法（高级，覆盖 --backend）：standard、rt_transmission 或 rt_function")
     p.add_argument("--mantissa", choices=("shader","rt"), default=argparse.SUPPRESS,
                    help="rt_function 尾数计算：shader（默认）或 rt 三角形求交")
+    p.add_argument("--rt-fusion", choices=("off","ray","hybrid"), default=argparse.SUPPRESS,
+                   help="融合门控和注意力。rt 尾数关闭 FP16 时，ray 用双通道求交树，hybrid 用三输入求交乘积表和 Shader 归约。可能改变输出，默认关闭")
+    add_rt_operators(p)
+    p.add_argument("--rt-tree", choices=RT_TREE_MODES, default=argparse.SUPPRESS,
+                   help="direct 使用求交树，cached 读整数叶表，geometric 通过射线读取几何叶缓存并归约。两种缓存树需要 rt + ray、优化开启、Shader FP16 关闭，可能改变输出")
     p.add_argument("--shader-fp16", action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS,
                    help="rt_function 的 NVFP4 内积使用 FP16 ALU（需 shaderFloat16）")
     p.add_argument("--optimize", action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS,
@@ -89,7 +94,6 @@ def parser():
     output.add_argument("--json", action="store_true", help="每次回复输出一个 JSON 对象")
     output.add_argument("--jsonl", action="store_true", help="输出结构化流式事件")
     p.add_argument("--status-only", action="store_true", help="加载后输出状态和显存明细，再退出")
-    p.add_argument("--benchmark", type=lambda v: bounded_int(v, 1, 100), default=0, help="重放提示的次数")
     p.add_argument("--load", type=Path, help="载入会话")
     p.add_argument("--session", type=Path, help="退出时保存会话的路径")
     p.add_argument("--log", type=Path, help="JSONL 日志路径")
@@ -104,18 +108,25 @@ def main(argv=None):
             stream.reconfigure(encoding="utf8")
     p = parser()
     args = p.parse_args(argv)
+    backend = getattr(args, 'backend', 'standard')
+    if backend == 'shader_tensor':
+        if hasattr(args, 'attention_backend') or hasattr(args, 'mlp_backend'):
+            p.error('--backend shader_tensor 同时选择 Attention 和 MLP')
+        if hasattr(args, 'rt_fusion'):
+            p.error('--backend shader_tensor 不使用 --rt-fusion')
     configure_environment(
         mantissa=getattr(args, "mantissa", None),
+        rt_fusion=getattr(args, "rt_fusion", None),
+        rt_ops=args.rt_ops,
+        rt_tree=getattr(args, "rt_tree", None),
         shader_fp16=getattr(args, "shader_fp16", None),
         optimize=getattr(args, "optimize", None),
         query_stats=getattr(args, "query_stats", None),
     )
-    attention_backend = getattr(args, "attention_backend", None) or getattr(args, "backend", None) or "standard"
-    mlp_backend = getattr(args, "mlp_backend", None) or getattr(args, "backend", None) or "standard"
+    attention_backend = getattr(args, "attention_backend", None)
+    mlp_backend = getattr(args, "mlp_backend", None)
     if not math.isfinite(args.sample_interval) or args.sample_interval < .2 or not 0 < args.aperture <= 2:
         p.error("采样间隔至少 0.2 秒；aperture 范围 (0,2]。")
-    if args.benchmark and args.prompt is None and args.prompt_file is None:
-        p.error("--benchmark 需要 --prompt 或 --prompt-file。")
     directory = LOCAL / "sessions" / (datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6])
     log = EventLog(None if args.no_log else args.log or directory / "events.jsonl")
     session_path = args.session or (log.path.parent / "session.json" if log.path else None)
@@ -136,7 +147,7 @@ def main(argv=None):
                                  readout_unroll=args.readout_unroll, readout_words=args.readout_words,
                                  prefill_batch=args.prefill_batch,matrix_rows=args.prefill_matrix_rows,
                                  attention_backend=attention_backend,attention_block=args.attention_block,mlp_backend=mlp_backend,
-                                 attention_v_members=args.attention_v_members)
+                                 attention_v_members=args.attention_v_members, backend=backend)
         session = ChatSession(native, encoder, args, console, monitor, log)
         monitor.progress("idle")
         monitor.sample()
@@ -153,8 +164,6 @@ def main(argv=None):
             prompt = (args.prompt_file.read_text(encoding="utf-8-sig") if args.prompt_file else
                       sys.stdin.read() if args.prompt == "-" else args.prompt)
             session.ask(prompt)
-            if args.benchmark:
-                session.benchmark(args.benchmark)
         else:
             console.welcome()
             while True:

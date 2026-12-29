@@ -56,6 +56,8 @@ public:
         std::vector<uint32_t> input;
         OpticalStateMarker snapshot;
         OpticalPathKey::Address address{};
+        OpticalPathKey::Key replayOrigin{};
+        uint32_t replayPrefix{};
         std::array<uint32_t, 2> stops{};
         bool addressReady = false;
         std::vector<std::shared_ptr<Block>> blocks;
@@ -67,7 +69,8 @@ public:
         }
     };
     Engine &e;
-    std::unique_ptr<ShapeMesh > directory;uint32_t directorySlots{};
+    std::unique_ptr<ShapeMesh> directory;
+    uint32_t directorySlots{}, publishedSlots{};
     Buffer *nodes{}, *queries{}, *results{}, *readback{};
     VkDescriptorSetLayout setLayout{};
     VkPipelineLayout layout{};
@@ -116,6 +119,7 @@ public:
         // Publication runs after all boundary captures have completed. Only
         // the lookup geometry grows; saved states and shared blocks stay put.
         directory=std::make_unique<ShapeMesh>(e,slots/blockTokens,96u,1u);
+        publishedSlots = 0u;
         e.release(nodes);e.release(queries);e.release(results);e.release(readback);
         auto usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         nodes=e.buffer(size_t(slots)*48u,usage);queries=e.buffer(size_t(slots)*48u,usage);results=e.buffer(size_t(slots)*4u,usage);
@@ -233,9 +237,12 @@ public:
     uint64_t blockBytes() const
     {
         uint64_t n = 0;
-        for (const auto &pair : blocks)
-            if (auto b = pair.second.lock())
-                n += b->bytes();
+        std::set<const Block *> unique;
+        for (const auto &entry : entries)
+            if (entry)
+                for (const auto &block : entry->blocks)
+                    if (unique.insert(block.get()).second)
+                        n += block->bytes();
         return n;
     }
     uint32_t size() const
@@ -262,11 +269,16 @@ public:
     void publish()
     {
         growDirectory();
-        std::vector<std::array<uint32_t, 12>> data(directorySlots);
-        std::vector<float> vertices(size_t(directorySlots)* 18u, 0.f);
+        // The directory is append-only. Updating a snapshot's stop IDs or
+        // replay address does not move its token key or any earlier triangle.
+        if (publishedSlots == size())
+            return;
+        const uint32_t added = size() - publishedSlots;
+        std::vector<std::array<uint32_t, 12>> data(added);
+        std::vector<float> vertices(size_t(added) * 18u, 0.f);
         const float corners[6][2]{{-1, -1}, {-1, 1}, {1, 1}, {-1, -1}, {1, 1}, {1, -1}};
-        for (uint32_t i = 0; i < entries.size(); i++)
-            if (auto &entry = entries[i])
+        for (uint32_t i = 0; i < added; i++)
+            if (auto &entry = entries[publishedSlots + i])
             {
                 data[i] = node(entry->key, uint32_t(entry->input.size()), true);
                 float xy[2];
@@ -275,14 +287,15 @@ public:
                     for (uint32_t axis = 0; axis < 2; axis++)
                         vertices[size_t(i )* 18u + v * 3u + axis] = xy[axis] + corners[v][axis] * .00005f;
             }
-        e.upload(nodes, data.data(), data.size()*sizeof(data[0]));
-        e.upload(directory->vertices, vertices.data(), vertices.size() * 4u);
+        e.upload(nodes, data.data(), data.size() * sizeof(data[0]), publishedSlots * sizeof(data[0]));
+        e.upload(directory->vertices, vertices.data(), vertices.size() * sizeof(float), size_t(publishedSlots) * 18u * sizeof(float));
         auto c = e.command();
         e.begin(c);
-        directory->build(c, directory->count, false);
+        directory->build(c, (size() + blockTokens - 1u) / blockTokens, false, false, publishedSlots / blockTokens);
         check(vkEndCommandBuffer(c), "end shared boundary publication");
         e.submit(c);
         vkFreeCommandBuffers(e.device, e.pool, 1, &c);
+        publishedSlots = size();
         for (auto it = blocks.begin(); it != blocks.end();)
             if (it->second.expired())
                 it = blocks.erase(it);else ++it;

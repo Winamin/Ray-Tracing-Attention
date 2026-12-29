@@ -8,23 +8,28 @@ import tempfile
 import numpy as np
 
 
+# rt_function_layout.hpp assigns one mask bit per plane in a TLAS bank.
+PAIR_PLANES = 8 * 2 * 8 * 8  # Scale fractions, relative signs and two magnitudes.
+PAIR_BANKS = PAIR_PLANES // 8
+
+
 class RTFunctionRuntime:
     """Debug scalar arithmetic, MLP and single-head attention through RT queries.
 
-    Dot products use a triangle's hit distance and barycentric coordinates
-    to construct mantissa multiples, then accumulate in FP32. Scalar operations
-    use their own surfaces, including a piecewise-linear exponential.
+    Generic matmul uses radix-4 mantissa products. The intersection_sum and
+    intersection_projection diagnostics always use the FP32 pair-plane tree,
+    independently of the generic mantissa backend and resident FP16 setting.
     """
 
     OPERATIONS = {
-        'add': 0, 'multiply': 1, 'divide': 2, 'sum': 3,
+        'add': 0, 'multiply': 1, 'divide': 2, 'sum': 3, 'intersection_sum': 8,
         'exp': 4, 'softmax': 5, 'matmul': 6, 'swiglu': 7,
     }
 
     def __init__(self):
         from ..compiler.build import build
         from ..compiler.spec import ModelSpec
-        from .settings import flag, mantissa_backend
+        from .settings import flag, fusion_mode, mantissa_backend
 
         # The existing build system supplies the worker and its SPIR-V. This
         # small specification is only a build configuration, not a loaded model.
@@ -46,12 +51,16 @@ class RTFunctionRuntime:
                 'exponential': 'piecewise_linear_rt_exp2',
                 'arithmetic': 'triangle_intersection_distance',
                 'operand_encoding': 'shader_integer_ieee754',
-                'softmax_reference_selection': 'rt_closest_hit',
+                'softmax_reference_selection': 'ieee754_comparison',
                 'dot_product': 'triangle_mantissa_radix4', 'product_triangles': 1,
-                'pair_planes': 0, 'pair_templates': 0, 'pair_instances': 0,
+                'pair_planes': PAIR_PLANES, 'pair_templates': PAIR_PLANES, 'pair_instances': PAIR_PLANES,
+                'intersection_projection': 'nvfp4_pair_planes', 'intersection_sum': 'rt_intersection',
                 'model_loaded': False,
             }
             self.metadata["mantissa_backend"] = mantissa_backend()
+            self.metadata["geometry_fusion"] = fusion_mode()
+            if self.metadata["geometry_fusion"] != 'off':
+                self.metadata['arithmetic'] = 'triangle_distance_and_barycentrics'
             self.metadata["shader_fp16"] = flag("RT_SHADER_FP16")
             if self.metadata["mantissa_backend"] == "shader":
                 self.metadata.update(dot_product="shader_mantissa_radix4", product_triangles=0)
@@ -103,10 +112,12 @@ class RTFunctionRuntime:
             raise RuntimeError('Geometry arithmetic response mismatch')
         rays, resident_bytes = struct.unpack_from('<2Q', payload, 16)
         setup_ms, gpu_ms, wall_ms = struct.unpack_from('<3d', payload, 32)
+        fields = {'off': 5, 'ray': 8, 'hybrid': 7}[self.metadata['geometry_fusion']]
         return {
             'values': np.frombuffer(payload, '<f4', count=output_count, offset=56).copy(),
-            'rays': rays, 'space_builds': builds, 'blas_count': 5, 'tlas_count': 1,
-            'instance_count': 5, 'product_triangles': 1, 'pair_planes': 0,
+            'rays': rays, 'space_builds': builds, 'blas_count': fields + PAIR_PLANES, 'tlas_count': 1 + PAIR_BANKS,
+            'instance_count': fields + PAIR_PLANES, 'product_triangles': self.metadata['product_triangles'],
+            'pair_planes': PAIR_PLANES,
             'space_bytes': resident_bytes, 'exponential_segments': segments,
             'setup_wall_ms': setup_ms, 'gpu_ms': gpu_ms, 'request_wall_ms': setup_ms + wall_ms,
             'exponential': 'piecewise_linear_rt_exp2',
@@ -123,6 +134,11 @@ class RTFunctionRuntime:
             rows, columns = matrix.shape
             result_shape = (() if left.ndim == 1 else (rows,)) if operation == 'sum' else left.shape
             result = self._request(16, rows, mode, (columns, 1), [matrix])
+        elif operation == 'intersection_sum':
+            # Opcode 19 has a separate scalar/paired flag. The generic
+            # operation number (8) is not a valid flag on the wire.
+            result = self.intersection_sum(left)
+            result_shape = () if left.ndim == 1 else (len(left),)
         elif operation == 'matmul':
             matrix = self._matrix(left)
             weights = self._matrix(right)
@@ -143,6 +159,42 @@ class RTFunctionRuntime:
             result_shape = left.shape
             result = self._request(16, left.size, mode, (1, 1), arrays)
         result['values'] = result['values'].reshape(result_shape)
+        return result
+
+    def _paired_mode(self, paired):
+        if paired and self.metadata['geometry_fusion'] == 'off':
+            raise ValueError('Paired diagnostics require RT_FUSION=ray or hybrid')
+        return int(bool(paired))
+
+    def intersection_sum(self, values, *, paired=False):
+        """Reduce rows, optionally using both barycentric coordinates per hit."""
+        matrix = self._matrix(values)
+        rows, columns = matrix.shape
+        result = self._request(19, rows, self._paired_mode(paired), (columns, 1), [matrix])
+        result['values'] = result['values'].reshape(rows)
+        return result
+
+    def intersection_projection(self, inputs, codes, scales, *, paired=False):
+        """Project E2M1 codes [M,K] with UE4M3 scales [M,ceil(K/16)].
+
+        paired=True exercises the fused tree's direct leaves and two-row sums.
+        The normal-range diagnostic does not classify or cache model rows.
+        """
+        data = self._matrix(inputs)
+        rows, width = data.shape
+        codes, scales = np.asarray(codes), np.asarray(scales)
+        if codes.ndim != 2 or not len(codes) or codes.shape[1] != width:
+            raise ValueError('Expected an E2M1 matrix matching the input width')
+        if scales.shape != (len(codes), (width + 15) // 16):
+            raise ValueError('Expected one UE4M3 byte per group of 16 weights')
+        for values, limit in ((codes, 16), (scales, 128)):
+            if values.dtype.kind not in 'ui' or values.min() < 0 or values.max() >= limit:
+                raise ValueError('Invalid integer NVFP4 coefficient or scale')
+        padded = np.pad(codes.astype(np.uint16), ((0, 0), (0, width % 2)))
+        routes = padded[:, ::2] | (padded[:, 1::2] << 4)
+        routes |= scales.astype(np.uint16)[:, np.arange(routes.shape[1]) // 8] << 8
+        result = self._request(20, rows, self._paired_mode(paired), (width, len(codes)), [data, routes])
+        result['values'] = result['values'].reshape(rows, len(codes))
         return result
 
     def mlp(self, inputs, gate_weights, up_weights, down_weights):
@@ -192,7 +244,12 @@ class RTFunctionRuntime:
             except (BrokenPipeError, OSError, subprocess.TimeoutExpired):
                 self.process.kill()
                 self.process.wait()
-        self.process.stdin.close()
+        try:
+            self.process.stdin.close()
+        except OSError:
+            # Preserve the original diagnostic if the worker exited on a bad ray.
+            if self.process.poll() is None:
+                raise
         self.process.stdout.close()
         self.stderr.close()
 

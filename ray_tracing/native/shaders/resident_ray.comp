@@ -51,6 +51,7 @@ bool throughLens(uint bank, uint domain, vec4 emission, out vec3 o, out vec3 d, 
     return d.z > 0;
 }
 float scalarValue(uint bits) {
+#if !RT_SHADER_TENSOR
     rayQueryEXT scalarRay;
     vec2 cell = 2.0 * vec2(bits % 256u, bits / 256u);
     rayQueryInitializeEXT(scalarRay, scalarAS, gl_RayFlagsOpaqueEXT, 255u, vec3(cell + vec2(.25), -4), .00001,
@@ -62,6 +63,7 @@ float scalarValue(uint bits) {
         atomicOr(control[3], 16u);
         return 0;
     }
+#endif
     uint at = bits * 9u;
     vec3 a = vec3(scalarVertices[at], scalarVertices[at + 1u], scalarVertices[at + 2u]),
          b = vec3(scalarVertices[at + 3u], scalarVertices[at + 4u], scalarVertices[at + 5u]),

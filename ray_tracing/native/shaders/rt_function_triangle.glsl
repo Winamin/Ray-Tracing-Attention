@@ -13,16 +13,31 @@ vec3 rtMantissaTriple(float first, float second, float third) {
     return 3.0 * vec3(first, second, third);
 #else
     rtCountArithmeticQuery();
+    vec3 m = vec3(first, second, third);
+#if RT_FUSION == RT_FUSION_HYBRID
+    // m in [1/2, 1) is (64*h + l) * 2^-24. The triangle edge is
+    // non-dyadic, so trace the upper 18 bits on a coarser grid.
+    uvec3 low = floatBitsToUint(m) & uvec3(63u);
+    m = uintBitsToFloat(floatBitsToUint(m) & uvec3(0xffffffc0u));
+#endif
     rayQueryEXT ray;
     rayQueryInitializeEXT(ray, arithmeticAS, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                          1u << RT_PRODUCT_FIELD, vec3(second, third, -first), 0.0, vec3(0.0, 0.0, RT_PRODUCT_LEG), 1.0);
-    while (rayQueryProceedEXT(ray)) {}
+                          1u << RT_PRODUCT_FIELD, vec3(m.yz, -m.x), 0.0, vec3(0.0, 0.0, RT_PRODUCT_LEG), 1.0);
+    rayQueryProceedEXT(ray);
     if (rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
         rtError(1u | (128u << RT_PRODUCT_FIELD));
         return vec3(uintBitsToFloat(0x7fc00000u));
     }
-    return RT_PRODUCT_SCALE * vec3(rayQueryGetIntersectionTEXT(ray, true),
-                                  rayQueryGetIntersectionBarycentricsEXT(ray, true));
+    vec3 products = RT_PRODUCT_SCALE * vec3(rayQueryGetIntersectionTEXT(ray, true),
+                                             rayQueryGetIntersectionBarycentricsEXT(ray, true));
+#if RT_FUSION == RT_FUSION_HYBRID
+    // With scaled hit error below 2^-19 this recovers 3*h exactly.
+    // Both terms are representable, with just one FP32 rounding on addition.
+    vec3 high = roundEven(products * 262144.0);
+    return high * (1.0 / 262144.0) + vec3(low) * (3.0 / 16777216.0);
+#else
+    return products;
+#endif
 #endif
 }
 

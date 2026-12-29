@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_ray_query : require
+#include "rt_model_config.h"
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) uniform accelerationStructureEXT arithmeticAS;
 layout(std430, set = 0, binding = 1) buffer ArithmeticValues {
@@ -13,6 +14,27 @@ layout(push_constant) uniform ArithmeticConfig {
     uint operation, rows, columns, channels, left, right, outputOffset, scratch, scale;
 } cfg;
 #include "rt_function_arithmetic.glsl"
+
+layout(std430, set = 0, binding = 3) readonly buffer PairRoutes { uvec2 planeAddresses[]; };
+uvec2 rtPairAddress(uint bank) { return planeAddresses[bank]; }
+#include "rt_pair_planes.glsl"
+#if RT_FUSION
+#include "rt_two_sums.glsl"
+#include "rt_pair_leaves.glsl"
+
+// Exercise the production direct leaf and the two-axis adder without a
+// model asset. This diagnostic deliberately bypasses the resident cache.
+float diagnosticLeaf(float x, float y, uint packed) {
+    uint codes = packed & 255u;
+    uint digits;
+    int exponent;
+    if ((codes & 0x77u) == 0u || !rtPairScale(packed >> 8u, digits, exponent)) return 0.0;
+    uint route = leafRoute(codes, digits, exponent);
+    float value = rtDirectLeaf(x, y, route);
+    if ((floatBitsToUint(value) & RT_MAGNITUDE) == 0u) return 0.0;
+    return rtScale((codes & 8u) != 0u ? -value : value, exponent);
+}
+#endif
 
 shared float reductionNodes[128];
 shared float maximumNodes[128];
@@ -31,12 +53,47 @@ float rtReduce(float contribution) {
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
+    if (cfg.operation == 8u || cfg.operation == 9u) {
+        uint pairs = (cfg.columns + 1u) / 2u;
+        uint index = gl_GlobalInvocationID.x;
+        uint row = index / pairs, pair = index % pairs;
+        if (row >= cfg.rows) return;
+        bool weighted = cfg.operation == 9u;
+        uint base = cfg.left + (weighted ? row / cfg.channels : row) * cfg.columns;
+        float a = arithmeticValues[base + pair * 2u];
+        bool paired = pair * 2u + 1u < cfg.columns;
+        float b = paired ? arithmeticValues[base + pair * 2u + 1u] : 0.0;
+        if (weighted) {
+            uint route = uint(arithmeticValues[cfg.right + (row % cfg.channels) * pairs + pair]);
+#if RT_FUSION
+            if (cfg.scale == 1u) {
+                arithmeticValues[cfg.outputOffset + index] = diagnosticLeaf(a, b, route);
+                return;
+            }
+#endif
+            arithmeticValues[cfg.outputOffset + index] = rtPlanePair(a, b, route & 255u, route >> 8u);
+            return;
+        }
+#if RT_FUSION
+        if (cfg.scale == 1u) {
+            if ((row & 1u) != 0u) return;
+            bool second = row + 1u < cfg.rows;
+            float c = second ? arithmeticValues[base + cfg.columns + pair * 2u] : 0.0;
+            float d = second && paired ? arithmeticValues[base + cfg.columns + pair * 2u + 1u] : 0.0;
+            vec2 result = paired ? rtSumTwo(vec2(a, c), vec2(b, d)) : vec2(a, c);
+            arithmeticValues[cfg.outputOffset + index] = result.x;
+            if (second) arithmeticValues[cfg.outputOffset + index + pairs] = result.y;
+            return;
+        }
+#endif
+        arithmeticValues[cfg.outputOffset + index] = paired ? rtPlaneSum(a, b) : a;
+        return;
+    }
     if (cfg.operation == 3u || cfg.operation == 5u) {
         uint row = gl_WorkGroupID.x;
         uint first = cfg.left + row * cfg.columns;
         if (cfg.operation == 5u) {
-            // Closest-hit comparison selects the stable reference in the same
-            // geometry space used for exponentials, reduction and division.
+            // The maximum uses IEEE ordering before the RT exponential.
             float selected = uintBitsToFloat(0xff800000u);
             for (uint axis = lane; axis < cfg.columns; axis += 128u)
                 selected = rtMaximum(selected, arithmeticValues[first + axis]);

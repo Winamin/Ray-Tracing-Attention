@@ -1,10 +1,13 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
 #include "resident_common.glsl"
+#if !RT_SHADER_TENSOR
 #include "resident_rt_function_key_data.glsl"
 layout(std430, set = 0, binding = 42) buffer GeometryHistoryScratch {
     uint geometryHistoryScratch[];
 };
+#endif
 layout(set = 0, binding = 46) uniform accelerationStructureEXT arithmeticAS;
 layout(std430, set = 0, binding = 47) buffer GeometryStatus {
     uint arithmeticStatus[];
@@ -21,6 +24,10 @@ uint localHistoryQueries = 0u;
 #endif
 #define RT_FUNCTION_PUBLISH_ERROR
 #include "rt_function_arithmetic.glsl"
+#if RT_OP_QK || RT_OP_PV || RT_OP_ARGMAX
+#include "rt_two_sums.glsl"
+#include "rt_extended_ops.glsl"
+#endif
 #include "resident_rt_function_coefficients.glsl"
 #include "resident_rt_function_projection_store.glsl"
 
@@ -36,9 +43,7 @@ shared uint historyInvalid;
 
 void geometryPublishCounters() {
 #if RT_RESIDENT_OPTIMIZED
-    // Normal resident geometry no longer reports per-query telemetry. The
-    // explicit geometry benchmark operations remain measurable.
-    if ((cfg.debug & 0x80000000u) == 0u && (operation < 9u || operation > 10u))
+    if ((cfg.debug & 0x80000000u) == 0u)
         return;
 #endif
     uint lane = gl_LocalInvocationID.x;
@@ -157,7 +162,7 @@ void geometryProjection() {
         uint local = lane;
         uint row = firstRow + local;
         float signal = geometryWork[local * 128u];
-        geometryStoreProjection(upPass ? 5u : matrixIndex, full, row, channel, signal, 1u);
+        geometryStoreProjection(upPass ? 5u : matrixIndex, full, row, channel, signal);
     }
 }
 
@@ -166,6 +171,7 @@ uint geometryHistoryFirst(uint row) {
     return max(cfg.checkpoint, time >= cfg.capacity ? time - cfg.capacity + 1u : 0u);
 }
 
+#if !RT_SHADER_TENSOR
 const uint geometryMissingSlot = 0xffffffffu;
 // Each query row stores hit slots and the earliest visible index of each class.
 uint geometryHistoryBase(uint localRow) {
@@ -255,6 +261,42 @@ void geometryTraceHistory() {
 #endif
 }
 
+#endif
+#if RT_CACHED_TREE
+#define RT_PRODUCT_TABLE arithmeticStatus
+#include "rt_tree_digit_product.glsl"
+#undef RT_PRODUCT_TABLE
+
+// The table contains 12 times each digit. For normalized m=M/2^24,
+// 3m = (12M)/2^26. Reuse it for both keys in the radix-4 dot product.
+float treeKeyTriple(uint bits) {
+    uint m = (bits & 0x7fffffu) | 0x800000u;
+    return float(treeDigitProductAt(m, 8u)) * (1.0 / 67108864.0);
+}
+
+float treeScorePair(float first, float second, RTPreparedPair beam) {
+    uvec2 bits = floatBitsToUint(vec2(first, second));
+    uvec2 magnitude = bits & RT_MAGNITUDE;
+    bvec2 zero = equal(magnitude, uvec2(0u));
+    beam.digits = mix(beam.digits, uvec2(0u), zero);
+    ivec2 e = mix(ivec2(magnitude >> 23u) + beam.exponent - 6, ivec2(127), zero);
+    // No table on non-tiled assets. For extreme inputs keep alignment
+    // before scaling, as in the direct pair evaluator. Each digit product
+    // is in [64,255] or zero, so two scaled values fit for e <= 245.
+    if (arithmeticStatus[5] != RT_TREE_SETUP_HITS || any(greaterThanEqual(magnitude, uvec2(RT_INFINITY))) ||
+        any(lessThan(mix(magnitude, uvec2(0x800000u), zero), uvec2(0x800000u))) ||
+        any(lessThan(e, ivec2(25))) || any(greaterThan(e, ivec2(245))))
+        return rtDotPair(first, second, beam);
+    vec2 m = uintBitsToFloat((bits & 0x7fffffu) | 0x3f000000u);
+    vec2 scale = uintBitsToFloat((uvec2(e) << 23u) | ((bits ^ beam.bits) & RT_SIGN));
+    precise vec2 products = vec2(rtDigitProduct(m.x, treeKeyTriple(bits.x), beam.digits.x),
+                                 rtDigitProduct(m.y, treeKeyTriple(bits.y), beam.digits.y)) * scale;
+    return products.x + products.y;
+}
+#endif
+
+// Prepare Q only once per segment, including when RT supplies the projection table.
+#define RT_PREPARED_Q (!RT_OP_QK && RT_FUSION && (RT_MANTISSA_SHADER || RT_FUSION == RT_FUSION_HYBRID))
 void geometryScore() {
     uint lane = gl_LocalInvocationID.x, head = gl_WorkGroupID.y % RT_ATTENTION_HEADS;
     uint localRow = gl_WorkGroupID.y / RT_ATTENTION_HEADS, row = localRow + cfg.index;
@@ -262,7 +304,19 @@ void geometryScore() {
     uint first = geometryHistoryFirst(row) + begin, time = absolute(row);
     if (first > time)
         return;
-    uint count = min(RT_FUNCTION_SCORE_SEGMENT, time - first + 1u), base = geometryHistoryBase(localRow);
+    uint count = min(RT_FUNCTION_SCORE_SEGMENT, time - first + 1u);
+#if RT_SHADER_TENSOR
+    // No class construction or reuse. Validate every live causal slot and
+    // keep all occurrences, including equal K packets with different V.
+    if (lane < count) {
+        uint slot = parameters[blockBase() + 41u] * cfg.capacity + (first + lane) % cfg.capacity;
+        if (slots[slot].x != first + lane) rtError(32u);
+        scoreSlots[lane] = slot;
+    }
+    barrier();
+    const uint representatives = 0xffffffffu;
+#else
+    uint base = geometryHistoryBase(localRow);
     if (lane < count) {
         uint index = begin + lane, slot = geometryHistoryScratch[base + index];
         scoreSlots[lane] = slot;
@@ -274,6 +328,7 @@ void geometryScore() {
         representatives |= scoreFlags[i] << i;
     if (representatives == 0u)
         return;
+#endif
     // Head width is at most 256, so each lane covers at most one coordinate pair.
     uint axis = lane * 2u;
     bool laneActive = axis < RT_ATTENTION_HEAD_DIM;
@@ -281,30 +336,72 @@ void geometryScore() {
     uint channel = head * RT_ATTENTION_HEAD_DIM + axis;
     if (laneActive)
         beam = rtPreparePair(queries[row * A + channel], queries[row * A + channel + 1u]);
+#if RT_PREPARED_Q
+    // Keep the same eight-bit Q significands, but prepare their scale once
+    // for the entire K segment. Fall back for extreme binary exponents.
+    bool normal = all(greaterThanEqual(beam.exponent, ivec2(-90))) && all(lessThanEqual(beam.exponent, ivec2(89)));
+    vec2 scale = uintBitsToFloat((uvec2(beam.exponent + ivec2(120)) << 23u) | (beam.bits & RT_SIGN));
+    vec2 coefficient = vec2(beam.digits) * scale;
+#endif
     for (uint i = 0u; i < count; i++) {
         float value = 0.0;
         if (laneActive && (representatives & (1u << i)) != 0u) {
             uint slot = scoreSlots[i];
             float key0 = geometryHistory(slot, channel, false);
             float key1 = geometryHistory(slot, channel + 1u, false);
-            value = rtDotPair(key0, key1, beam);
+#if RT_PREPARED_Q
+            if (normal) {
+                precise vec2 products = vec2(key0, key1) * coefficient;
+                value = products.x + products.y;
+            } else
+#endif
+#if RT_OP_QK
+                // Preserve the rounded query coefficient. Recompute triples
+                // online instead of reading the startup digit table.
+                value = rtDotPair(key0, key1, beam);
+#elif RT_CACHED_TREE
+                value = treeScorePair(key0, key1, beam);
+#else
+                value = rtDotPair(key0, key1, beam);
+#endif
         }
         geometryWork[i * 128u + lane] = value;
     }
     barrier();
     for (uint stride = 64u; stride != 0u; stride >>= 1u) {
-        if (lane < stride)
+        if (lane < stride) {
+#if RT_OP_QK
+            for (uint token = 0u; token < count; token += 2u) {
+                if ((representatives & (3u << token)) == 0u) continue;
+                uint at = token * 128u + lane;
+                bool paired = token + 1u < count;
+                vec2 a = vec2(geometryWork[at], paired ? geometryWork[at + 128u] : 0.0);
+                vec2 b = vec2(geometryWork[at + stride], paired ? geometryWork[at + 128u + stride] : 0.0);
+                vec2 sums = rtSumTwo(a, b);
+                geometryWork[at] = sums.x;
+                if (paired) geometryWork[at + 128u] = sums.y;
+            }
+#else
             for (uint token = 0u; token < count; token++) {
                 uint at = token * 128u + lane;
                 geometryWork[at] += geometryWork[at + stride];
             }
+#endif
+        }
         barrier();
     }
     if (lane < count && (representatives & (1u << lane)) != 0u) {
         uint at = (localRow * RT_ATTENTION_HEADS + head) * cfg.padding1 + begin + lane;
+#if RT_PREPARED_Q
+        float score = geometryWork[lane * 128u] * float(RT_ATTENTION_INVERSE_SCALE);
+        geometryScores[at] = rtFinite(score) ? score : rtInvalid(8u);
+#else
         geometryScores[at] = rtMultiply(geometryWork[lane * 128u], float(RT_ATTENTION_INVERSE_SCALE));
+#endif
     }
 }
+
+#include "resident_rt_values.glsl"
 
 void geometryAttention() {
     uint lane = gl_LocalInvocationID.x, head = gl_WorkGroupID.x, localRow = gl_WorkGroupID.y,
@@ -314,9 +411,14 @@ void geometryAttention() {
         return;
     uint count = time - first + 1u;
     uint base = (localRow * RT_ATTENTION_HEADS + head) * cfg.padding1;
+#if !RT_SHADER_TENSOR
     uint historyBase = geometryHistoryBase(localRow);
+#endif
     float maximum = uintBitsToFloat(0xff800000u);
     for (uint index = lane; index < count; index += 128u) {
+#if RT_SHADER_TENSOR
+        float score = geometryScores[base + index];
+#else
         uint slot = geometryHistoryScratch[historyBase + index];
         uint representative =
             slot == geometryMissingSlot ? geometryMissingSlot : geometryRepresentative(historyBase, slot);
@@ -324,27 +426,78 @@ void geometryAttention() {
                                                             : uintBitsToFloat(0xff800000u);
         if (representative != index)
             geometryScores[base + index] = score;
+#endif
         maximum = rtMaximum(maximum, score);
     }
     memoryBarrierBuffer();
     maximum = geometryMaximum(maximum);
+    uint secondPlane = gl_NumWorkGroups.y * RT_ATTENTION_HEADS * cfg.padding1;
     float partial = 0.0;
     for (uint index = lane; index < count; index += 128u) {
+#if RT_FUSION
+        if (operation == RT_SOFTMAX_OP) {
+            uint slot = parameters[blockBase() + 41u] * cfg.capacity + (first + index) % cfg.capacity;
+            vec2 energy = geometryEnergy(geometryScores[base + index] - maximum, slot, head);
+            geometryScores[secondPlane + base + index] = energy.y;
+            // Only the attention diagnostic reads normalized weights back.
+            if (cfg.step != 0u) geometryScores[base + index] = energy.x;
+            partial += energy.x;
+            continue;
+        }
+#endif
+#if RT_SHADER_TENSOR
+        float energy = exp(geometryScores[base + index] - maximum);
+#else
         float energy = rtExp(rtSubtract(geometryScores[base + index], maximum));
+#endif
         geometryScores[base + index] = energy;
         partial += energy;
     }
     memoryBarrierBuffer();
     barrier();
     float denominator = geometryReduce(partial);
-    for (uint index = lane; index < count; index += 128u)
-        geometryScores[base + index] = rtDivide(geometryScores[base + index], denominator);
+#if RT_FUSION
+    if (operation == RT_SOFTMAX_OP) {
+        if (cfg.step != 0u)
+            for (uint index = lane; index < count; index += 128u)
+                geometryScores[base + index] /= denominator;
+    } else
+#endif
+    {
+        for (uint index = lane; index < count; index += 128u) {
+            float weight = RT_SHADER_TENSOR != 0 ? geometryScores[base + index] / denominator
+                                          : rtDivide(geometryScores[base + index], denominator);
+            geometryScores[base + index] = weight;
+            if (operation == RT_SOFTMAX_OP)
+                geometryScores[secondPlane + base + index] = rtPrepareMultiplier(weight).inverse;
+        }
+    }
     for (uint index = count + lane; index < cfg.padding1; index += 128u)
         geometryScores[base + index] = 0.0;
+    if (lane == 0u) {
+        uint at = (row * max(H, uint(RT_ATTENTION_HEADS)) + head) * 2u;
+        physical[at] = RT_SHADER_TENSOR != 0 ? maximum + 20.0 : rtAdd(maximum, 20.0);
+        physical[at + 1u] = denominator;
+    }
+    if (operation == RT_SOFTMAX_OP) return;
     memoryBarrierBuffer();
     barrier();
     float low = 0.0, high = 0.0;
     uint layerBase = parameters[blockBase() + 41u] * cfg.capacity;
+#if RT_SHADER_TENSOR
+    // Single-plane fallback for a very large score row. Reuse the raw V
+    // coefficient and the normalized weight when the second plane cannot fit.
+    for (uint axis = lane; axis < RT_ATTENTION_HEAD_DIM; axis += 128u) {
+        uint channel = head * RT_ATTENTION_HEAD_DIM + axis;
+        float sum = 0.0;
+        for (uint j = 0u; j < count; ++j) {
+            uint slot = layerBase + (first + j) % cfg.capacity;
+            sum += geometryScores[base + j] * geometryHistory(slot, channel, true);
+        }
+        float gate = RT_ATTENTION_GATE == 1 ? feedForward[row * W + channel] : 0.0;
+        detector[row * A + channel] = geometryReadout(sum, 1.0, gate);
+    }
+#else
     uint layerEnd = layerBase + cfg.capacity;
     uint historySlot = layerBase + first % cfg.capacity;
     for (uint chunk = 0u; chunk < count; chunk += geometryBeamBatch) {
@@ -377,11 +530,7 @@ void geometryAttention() {
             high = rtMultiply(high, rtSigmoid(feedForward[row * W + channel]));
         detector[row * A + channel] = high;
     }
-    if (lane == 0u) {
-        uint at = (row * max(H, uint(RT_ATTENTION_HEADS)) + head) * 2u;
-        physical[at] = rtAdd(maximum, 20.0);
-        physical[at + 1u] = denominator;
-    }
+#endif
 }
 
 void geometryWord() {
@@ -412,7 +561,11 @@ void geometryChoose(inout float value, inout uint token, float candidate, uint i
         }
         return;
     }
+#if RT_OP_ARGMAX
+    if (rtLogitChoice(value, candidate) == 1u) {
+#else
     if (rtMaximumChoice(value, candidate) == 1u) {
+#endif
         value = candidate;
         token = identity;
     }
@@ -450,7 +603,7 @@ void geometryWordMaximum() {
             wordResult[2176u + gl_WorkGroupID.x] = token;
         } else {
             wordResult[0] = token;
-            wordResult[1] = floatBitsToUint(rtAdd(value, 20.0));
+            wordResult[1] = floatBitsToUint(RT_SHADER_TENSOR != 0 ? value + 20.0 : rtAdd(value, 20.0));
             wordResult[2] = floatBitsToUint(1.0);
             wordResult[3] = floatBitsToUint(1.0);
             control[0] = token;
@@ -464,26 +617,6 @@ void geometryWordMaximum() {
     }
 }
 
-void geometryBench() {
-    uint id = cfg.checkpoint + gl_GlobalInvocationID.x;
-    if (id >= cfg.index)
-        return;
-    uint repeats = operation == 9u ? 1u : 256u;
-    float direction = (cfg.debug & 2u) != 0u ? -1.0 : 1.0;
-    for (uint i = 0u; i < repeats; ++i) {
-        float x = 0.5 + float((id + i) & 255u) / 512.0;
-        rayQueryEXT query;
-        rtLocalQueries++;
-        rayQueryInitializeEXT(query, arithmeticAS, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                              1u << RT_PRODUCT_FIELD, vec3(x, 0.5, -x), 0.0, vec3(0.0, 0.0, direction * RT_PRODUCT_LEG),
-                              1.0);
-        while (rayQueryProceedEXT(query)) {
-        }
-        if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
-            localHistoryQueries++;
-    }
-}
-
 void main() {
     if (stopped())
         return;
@@ -491,15 +624,17 @@ void main() {
         geometryProjection();
     else if (operation == 2u)
         geometryScore();
-    else if (operation == 3u)
+    else if (operation == 3u || operation == RT_SOFTMAX_OP)
         geometryAttention();
+    else if (operation == RT_PV_OP)
+        geometryValues();
     else if (operation == 5u)
         geometryWord();
     else if (operation == 6u || operation == 7u)
         geometryWordMaximum();
-    else if (operation == 9u || operation == 10u)
-        geometryBench();
-    else if (operation == 11u)
+#if !RT_SHADER_TENSOR
+    else if (operation == RT_HISTORY_OP)
         geometryTraceHistory();
+#endif
     geometryPublishCounters();
 }

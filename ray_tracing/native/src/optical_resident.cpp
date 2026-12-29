@@ -161,14 +161,17 @@ public:
     bool rtTransmissionMLP = false, geometricMLP = false, lazyWordScene = false, geometryQueryStatsEnabled = false, attentionDiagnosticDirty = false, attentionStatsEnabled = false, attentionVMemberDistribution = false, attentionLocalSplit = false;
     std::unique_ptr<RTArithmeticSpace> geometrySpace;
     Buffer *geometryStatus{}, *geometryScores{};
-    VkPipeline geometryPipelines[12]{}, geometryKeyPipeline{};
-    VkPipeline nvfp4Pipelines[6]{};
+    VkPipeline geometryPipelines[RT_SOFTMAX_OP + 1u]{}, geometryKeyPipeline{};
+    VkPipeline nvfp4Pipelines[8]{};
     Buffer *nvfp4Table{}, *nvfp4Partials{};
     std::array<uint32_t, MODEL_LAYERS> nvfp4Matrices{};
     uint32_t nvfp4BatchRows{};
+    std::unique_ptr<RTPairPlanes> pairPlanes;
+    std::unique_ptr<ShapeMesh> leafScene;
     uint32_t nvfp4TokenTile{};
     uint32_t nvfp4BatchWidth{128u};
     bool nvfp4Head{};
+    bool nvfp4UnpackPairs{};
     bool subgroupShuffle{};
     VkPhysicalDeviceLimits deviceLimits{};
     struct GeometryKeyLayer
@@ -182,6 +185,7 @@ public:
     std::unique_ptr<ShapeMesh> geometryKeyBatch;
     Buffer *geometryKeyWork{};
     uint32_t geometryScoreStride=1u, geometryScoreRows=1u;
+    bool geometryParallelPV = false;
     Buffer *attentionReceipts{};
     VkPipeline attentionReceiptPipelines[12]{};
     uint32_t attentionLocalParallelNormalize=2u;
@@ -233,8 +237,10 @@ public:
     std::vector<uint32_t> cachedPrefix, currentGenerated;
     uint32_t stableTokens{};
     std::unique_ptr<SharedHistoryCache> sharedHistory;
+    std::shared_ptr<SharedHistoryCache::Entry> deferredPrefix;
     std::vector<std::shared_ptr<SharedHistoryCache::Block>> liveHistoryBlocks;
     OpticalPathKey::Address pathAddress{};
+    OpticalPathKey::Key prefixAddress{};
     uint32_t prefixTokens{}, stateCursor{}, cacheEpoch{};
     bool gpuFieldReady = false;
     OpticalPathKey::Address gpuFieldAddress{};
@@ -270,6 +276,10 @@ public:
             throw std::runtime_error("Unknown MLP backend");
         rtTransmissionMLP = mlpBackend == "rt_transmission";
         geometricMLP = mlpBackend == "rt_function";
+        if (RT_OP_MASK && (attentionBackend != 6u || !geometricMLP))
+            throw std::runtime_error("Extended ray operators require rt_function for attention and MLP");
+        if (RT_SHADER_TENSOR && (attentionBackend != 6u || !geometricMLP || sparseRouting))
+            throw std::runtime_error("shader_tensor requires both resident projection backends and full routing");
         lazyWordScene = RT_RESIDENT_OPTIMIZED && (geometricMLP || attentionBackend == 6u);
         const char *queryStats = environment("RT_QUERY_STATS", "RT_FUNCTION_QUERY_STATS");
         geometryQueryStatsEnabled = queryStats && std::string(queryStats) == "1";
@@ -329,7 +339,8 @@ public:
         for (uint32_t i = 0; i < MODEL_FULL; i++)
             p[32u + i * 64u + 45u] = MODEL_FULL_LAYERS[i];
 
-        wideCooperative = e.cooperativeMatrix2 && RT_ATTENTION_HEAD_DIM % 32u == 0u && !(std::getenv("RT_PREFILL_COOPERATIVE") && std::string(std::getenv("RT_PREFILL_COOPERATIVE")) != "2");
+        wideCooperative = e.cooperativeMatrix2 && (!RT_SHADER_TENSOR || e.cooperativeF16Panel) &&
+            RT_ATTENTION_HEAD_DIM % 32u == 0u && !(std::getenv("RT_PREFILL_COOPERATIVE") && std::string(std::getenv("RT_PREFILL_COOPERATIVE")) != "2");
         const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         const uint64_t matrixBytes = uint64_t(header[7]) * sizeof(uint32_t);
         parameters = e.buffer(p.size() * sizeof(uint32_t), usage);
@@ -454,10 +465,9 @@ public:
 #endif
         featureWork = e.buffer(featureWords * 4u, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
         featureRays = floats(size_t(workRows) * (sparseRouting ? 4u : 1u) * 4u);
-        featureDown = floats(sparseRouting ? size_t(depth) * MODEL_FF * 1024 : (wideCooperative && MODEL_RECURRENT && MODEL_STATE_HEADS % 32u == 0u ? size_t(MODEL_RECURRENT) * MODEL_STATE_HEADS * MODEL_D : 1));
         partialDown = floats(sparseRouting ? size_t(workRows) * 96 * MODEL_D : 1);
         attentionReceipts = e.buffer(4u, usage);
-        geometryStatus = e.buffer(32u, usage);
+        geometryStatus = e.buffer(32u + (RT_CACHED_TREE ? RT_TREE_TABLE_WORDS * sizeof(uint32_t) : 0u), usage);
         geometryScores = e.buffer(4u, usage);
         uint32_t geometryInitial[8]{};
         e.upload(geometryStatus, geometryInitial, sizeof(geometryInitial));
@@ -465,6 +475,9 @@ public:
             geometrySpace = std::make_unique<RTArithmeticSpace>(e);
         if (geometrySpace)
             allocateNVFP4(p);
+        const bool legacyControls = !RT_SHADER_TENSOR && wideCooperative && MODEL_RECURRENT && MODEL_STATE_HEADS % 32u == 0u;
+        featureDown = floats(sparseRouting ? size_t(depth) * MODEL_FF * 1024 :
+                             (legacyControls ? size_t(MODEL_RECURRENT) * MODEL_STATE_HEADS * MODEL_D : 1));
         pathScoreDummy = e.buffer(32u, usage);
         uint32_t noPathScores[8]{};
         e.upload(pathScoreDummy, noPathScores, sizeof(noPathScores));
@@ -553,35 +566,74 @@ public:
         for (uint32_t l = 0; l < depth; l++)
             bind(layerSets[l], false, l);
         bind(initialSet, true);
+        if (geometrySpace) e.residentPipelines.begin(e.device, e.physical, e.directory);
+        const bool geometryAttention = geometryKeyBatch || (RT_SHADER_TENSOR && MODEL_FULL);
         if (geometrySpace)
-            for (uint32_t operation=0;operation<(geometryKeyBatch?12u:11u);operation++)
-                if (operation != 8u)
-                    geometryPipelines[operation]=e.pipeline("resident_rt_function_model",layout,operation,matrixBatchRows,0xffffffffu,wordTile,128u);
+            for (uint32_t operation=0;operation<(geometryAttention ? RT_SOFTMAX_OP + 1u : RT_PV_OP);operation++)
+                if ((operation != RT_PV_OP && operation != RT_SOFTMAX_OP) ||
+                    (geometryAttention && (RT_RESIDENT_OPTIMIZED || RT_FUSION)))
+                    geometryPipelines[operation]=residentArithmeticPipeline("resident_rt_function_model",operation,matrixBatchRows);
         if (geometryKeyBatch)
             geometryKeyPipeline=e.pipeline("resident_rt_function_key_index",layout,0u,1u,0xffffffffu,wordTile,128u);
         if (nvfp4Table)
         {
-            for (uint32_t stage = 0; stage < 3u; ++stage)
-                nvfp4Pipelines[stage] = e.pipeline("resident_rt_function_nvfp4", layout, stage);
-            for (uint32_t tile : {2u, 4u, 8u})
-                if (tile * (RT_NVFP4_COLUMN_TILE + 1u) * 8u * sizeof(float) + 32u <= deviceLimits.maxComputeSharedMemorySize)
-                    nvfp4Pipelines[tile == 2u ? 3u : tile == 4u ? 4u : 5u] =
-                        e.pipeline(("resident_rt_function_nvfp4_batch" + std::to_string(tile)).c_str(), layout, tile == 2u ? 3u : tile == 4u ? 4u : 5u, 1u, 0xffffffffu, wordTile, nvfp4BatchWidth);
+            // The pair decoder uses a binary16 subnormal bit pattern for
+            // E2M1 0.5. Keep the table on untested drivers and in off mode.
+            nvfp4UnpackPairs = RT_NVFP4_INLINE_INPUT && RT_FUSION && properties.properties.vendorID == 0x10deu;
+            const uint32_t codeWidth = nvfp4UnpackPairs ? 2u : 1u;
+            for (uint32_t stage = 0; stage < (pairPlanes && !RT_GEOMETRIC_TREE ? 4u : 3u); ++stage)
+                nvfp4Pipelines[stage] = residentArithmeticPipeline("resident_rt_function_nvfp4", stage, codeWidth);
+            if (pairPlanes && RT_RESIDENT_OPTIMIZED && !RT_GEOMETRIC_TREE)
+                nvfp4Pipelines[RT_PAIR_CACHE_STAGE] = e.pipeline("resident_rt_function_nvfp4", layout, RT_PAIR_CACHE_STAGE);
+#if RT_CACHED_TREE
+            if (pairPlanes) initializeTreeDigits();
+#endif
+            if (!pairPlanes)
+            {
+                if (RT_RESIDENT_OPTIMIZED)
+                    for (uint32_t stage : {RT_NVFP4_GROUP_PROJECT, RT_NVFP4_GROUP_FINISH})
+                        nvfp4Pipelines[stage] = residentArithmeticPipeline("resident_rt_function_nvfp4", stage, codeWidth);
+                for (uint32_t tile : {2u, 4u, 8u})
+                    if (tile * (RT_NVFP4_COLUMN_TILE + 1u) * 8u * sizeof(float) + 32u <= deviceLimits.maxComputeSharedMemorySize)
+                        nvfp4Pipelines[tile == 2u ? 3u : tile == 4u ? 4u : 5u] =
+                            e.pipeline(("resident_rt_function_nvfp4_batch" + std::to_string(tile)).c_str(), layout, tile == 2u ? 3u : tile == 4u ? 4u : 5u, 1u, 0xffffffffu, wordTile, nvfp4BatchWidth);
+            }
+        }
+        // Only op 18 needs the fixed-stride recurrent control decoder.
+        // Do not force every other math specialization to compile it.
+        constexpr uint32_t controlRows = MODEL_STATE_HEADS % RT_NVFP4_TILE_ROWS ? MODEL_STATE_HEADS : 0u;
+        constexpr uint32_t controlFormat = RT_NVFP4_TILED_TYPE | (controlRows << 11u);
+        bool tiledControl = RT_RESIDENT_OPTIMIZED && MODEL_RECURRENT && attentionBackend == 6u;
+        bool geometryInputs = attentionBackend == 6u, geometryOutputs = geometryInputs;
+        for (uint32_t l = 0; l < depth; ++l)
+        {
+            if (fullLayer(l)) continue;
+            const uint32_t base = 32u + l * 64u;
+            tiledControl &= p[base + 39u] == controlFormat && p[base + 40u] == controlFormat;
+            // Match the fallback conditions in projectGeometryAttention.
+            geometryInputs &= (nvfp4Matrices[l] & nvfp4AttentionInputMask) != 0u;
+            geometryOutputs &= hasNVFP4(l, nvOutput);
         }
         for (uint32_t i = 0; i < 35; i++)
-            if (i != 2 && i != 4 && i != 5 && i != 10)
+            if (i == 18u && tiledControl)
+                math[i] = e.pipeline("resident_math_nvfp4_control", layout, i);
+            else if (i != 2 && i != 4 && i != 5 && i != 10)
                 math[i] = e.pipeline("resident_math", layout, i, 1u, 0xffffffffu, wordTile, i == 16u ? readoutWords * 32u : 128u, featureTile, readoutUnroll, readoutWords, quantization == 4u ? (i == 16u ? p[15] : 0xffffffffu) : 0xffffffffu);
         for (uint32_t i = 0; i < 14; i++)
             if (i < 4 || i > 7 || i == 5)
                 ray[i] = e.pipeline("resident_ray", layout, i, 32u, 0xffffffffu, wordTile, i == 0 || i == 12 || i == 13 ? 32u : 128u, featureTile);
         for (uint32_t kind = 2; kind <= 5; kind++)
-            if ((!rtTransmissionMLP && !geometricMLP) || kind == 2u || kind == 5u)
-                for (uint32_t batch = 0; batch < 2; batch++)
-                    matrixProjection[kind - 2][batch] = e.pipeline("resident_math", layout, 2u, batch ? matrixBatchRows : 1u, kind, wordTile, 128u, featureTile);
+        {
+            if ((kind == 2u && geometryOutputs) || (kind == 5u && geometryInputs)) continue;
+            if ((kind == 3u || kind == 4u) && (rtTransmissionMLP || geometricMLP)) continue;
+            for (uint32_t batch = 0; batch < 2; batch++)
+                matrixProjection[kind - 2][batch] = e.pipeline("resident_math", layout, 2u, batch ? matrixBatchRows : 1u, kind, wordTile, 128u, featureTile);
+        }
         if (rtTransmissionMLP)
             for (uint32_t kind = 0; kind < 2; kind++)
                 for (uint32_t batch = 0; batch < 2; batch++)
                     opticalMlp[kind][batch] = e.pipeline("resident_mlp", layout, kind, batch ? matrixBatchRows : 1u, 0xffffffffu, wordTile, 128u, featureTile);
+        if (!geometryInputs)
         {
             std::map<std::pair<uint32_t, uint32_t>, VkPipeline> cached;
             const uint32_t projections[4]{0u, 1u, 6u, 8u}, formats[4]{10u, 12u, 22u, 33u};
@@ -610,26 +662,30 @@ public:
                 matrixPack = e.pipeline("resident_pack", layout, 0u, 1u, 0xffffffffu, wordTile, 128u, featureTile);
                 if (attentionBackend == 0u)
                     matrixAttention = e.pipeline("resident_attention", layout, 0u, 1u, 0xffffffffu, wordTile, 256u, featureTile);
-                if(attentionBackend == 0u && prefillDecodedData){
+                if((attentionBackend == 0u || RT_SHADER_TENSOR) && prefillDecodedData){
                     prefillDecodePipeline=e.pipeline("resident_attention_prefill_decode",layout,0u,1u,0xffffffffu,wordTile,256u,featureTile);
                     prefillScratchAttention=e.pipeline("resident_attention_prefill_scratch",layout,0u,64u,128u,wordTile,256u,featureTile);
                     ownedCooperative.push_back(prefillDecodePipeline);ownedCooperative.push_back(prefillScratchAttention);
-                }fastState = e.pipeline("resident_state", layout, 21u, 1u, 0xffffffffu, wordTile, 128u, featureTile);
+                }
+                if (!RT_OP_STATE) fastState = e.pipeline("resident_state", layout, 21u, 1u, 0xffffffffu, wordTile, 128u, featureTile);
                 std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>, VkPipeline> cache;
                 auto pipe = [&](uint32_t stage, uint32_t pass, uint32_t format, uint32_t projection = 0xffffffffu, uint32_t up = 0xffffffffu)
                 {auto id=std::make_tuple(stage,pass,format,projection,up);if(!cache.count(id)){auto handle=e.pipeline("resident_batch2",layout,stage,pass,projection,wordTile,256u,featureTile,1u,4u,format,up);cache[id]=handle;ownedCooperative.push_back(handle);}return cache[id]; };
                 for (uint32_t l = 0; l < depth; l++)
                 {
                     uint32_t base = 32u + l * 64u;
-                    cooperativeOutputs.push_back(pipe(2u, 1u, p[base + 14u], 2u));
+                    if (!geometryOutputs)
+                        cooperativeOutputs.push_back(pipe(2u, 1u, p[base + 14u], 2u));
                     if (!rtTransmissionMLP && !geometricMLP)
                     {
                         cooperativeGates.push_back(pipe(28u, 1u, p[base + 16u], 0xffffffffu, p[base + 20u]));
                         cooperativeDowns.push_back(pipe(33u, 1u, p[base + 18u]));
                     }
-                    cooperativeQKV.push_back({pipe(2u, 1u, p[base + 10u], 0u), pipe(2u, 1u, p[base + 12u], 1u), pipe(2u, 1u, p[base + 22u], 6u), pipe(2u, 1u, p[base + 33u], 8u)});
+                    if (!geometryInputs)
+                        cooperativeQKV.push_back({pipe(2u, 1u, p[base + 10u], 0u), pipe(2u, 1u, p[base + 12u], 1u), pipe(2u, 1u, p[base + 22u], 6u), pipe(2u, 1u, p[base + 33u], 8u)});
                     std::array<VkPipeline, 2> auxiliaryPipes{}, controlPack{};
-                    if (!fullLayer(l) && MODEL_STATE_HEADS % 32u == 0u)
+                    // The standard auxiliary kernel expects unscaled contiguous input.
+                    if (legacyControls && !fullLayer(l))
                         for (uint32_t b = 0; b < 2; b++)
                         {
                             auxiliaryPipes[b] = e.pipeline("resident_auxiliary", layout, 0u, b, 0xffffffffu, wordTile, 128u, featureTile, 1u, 4u, p[base + (b ? 39u : 40u)]);
@@ -642,7 +698,8 @@ public:
                 }
             }
         }
-        if (quantization == 4u)
+        initializeTensor();
+        if (quantization == 4u && !geometryOutputs)
         {
             std::map<uint32_t, std::array<VkPipeline, 2>> cached;
             for (uint32_t l = 0; l < depth; l++)
@@ -665,6 +722,8 @@ public:
             replyTree = std::make_unique<ReplyTreeCache>(e, control, wordResult, opticalPath->addresses);
             sharedHistory = std::make_unique<SharedHistoryCache>(e);
         }
+        e.residentPipelines.save(e.device);
+        e.residentPipelines.release(e.device);
         VkQueryPoolCreateInfo rtPool{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         rtPool.queryType = VK_QUERY_TYPE_TIMESTAMP;
         rtPool.queryCount = RT_TIMESTAMP_COUNT;
@@ -760,7 +819,9 @@ public:
         if (geometryKeyBatch && absolutePosition && !attentionDiagnosticDirty)
         {
             c=e.command();begin(c);
-            rebuildGeometryKeys(c,std::min(previous,absolutePosition));
+            // During reply replay the model field can still be at a later
+            // endpoint than the logical token cursor.
+            rebuildGeometryKeys(c, std::min(previous, gpuFieldReady ? gpuFieldPosition : absolutePosition));
             check(vkEndCommandBuffer(c), "end geometry key index growth");
             e.submit(c);
             vkFreeCommandBuffers(e.device,e.pool,1u,&c);
@@ -787,7 +848,7 @@ public:
         boundSet = VK_NULL_HANDLE;
     }
     uint32_t residentBindingCount() const { return nvfp4Table ? 58u : geometryKeyBatch ? 55u : 50u; }
-    bool usesResidentBinding(uint32_t i) const { return i < 50u || (i < 55u && geometryKeyBatch) || i >= 56u; }
+    bool usesResidentBinding(uint32_t i) const { return i < 50u || (i < 55u && geometryKeyBatch) || (i == 55u && leafScene) || i >= 56u; }
     static VkDescriptorType residentBindingType(uint32_t i)
     {
         return ((i < 5u && i != 2u) || i == 32u || i == 39u || i == 43u || i == 46u || i == 50u || i == 51u)
@@ -826,7 +887,7 @@ public:
         Buffer *wordVertices = words ? words->vertices : scalars->vertices;
         Buffer *buffers[58]{nullptr, nullptr, propagation, nullptr, nullptr, parameters, nullptr, nullptr, state, normalized, query, key, keyGeometry, initial && words ? words->vertices : history->vertices, decoded, geometry, slots, rays, hits, paths, detector, physical, wordDecoded, scalars->vertices, wordResult, lenses->vertices, baseChart, feedForward, auxiliary, prompt, control, audit, nullptr, features ? features->vertices : scalars->vertices, featureWork, featureRays, featureDown, partialDown, wordVertices, nullptr, pathPayload, pathScoreWork ? pathScoreWork : pathScoreDummy, attentionReceipts, nullptr, prefillDecodedData?prefillDecodedData:attentionClassScratch, prefillDecodedMeta?prefillDecodedMeta:classPayload, nullptr, geometryStatus, geometryScores,
                             keys ? keys->classes : attentionClassDummy, nullptr, nullptr, keys ? keys->scene->vertices : scalars->vertices,
-                            geometryKeyBatch ? geometryKeyBatch->vertices : nullptr, geometryKeyWork, nullptr, nvfp4Table, nvfp4Partials};
+                            geometryKeyBatch ? geometryKeyBatch->vertices : nullptr, geometryKeyWork, leafScene ? leafScene->vertices : nullptr, nvfp4Table, nvfp4Partials};
         VkDescriptorBufferInfo infos[58]{};
         VkDescriptorBufferInfo basisInfos[RT_BASIS_CHUNKS]{};
         for (uint32_t c = 0; c < RT_BASIS_CHUNKS; c++)
@@ -930,8 +991,12 @@ public:
     }
     void launch(VkCommandBuffer c, VkPipeline *pipelines, ResidentConfig cfg, uint32_t x, uint32_t y = 1, uint32_t z = 1, VkDescriptorSet target = VK_NULL_HANDLE)
     {
-        cfg.padding0 = sparseRouting ? 1u : exactRT ? 2u
-                                                    : 0u;
+        // Geometry MLP consumes the full row and never reads a feature ray.
+#if RT_OP_MASK
+        if (pipelines == math && geometryQueryStatsEnabled) cfg.debug |= 0x80000000u;
+#endif
+        bool omitFeatureRay = geometricMLP && pipelines == math && cfg.stage == 1u && cfg.index == 1u;
+        cfg.padding0 = sparseRouting ? 1u : exactRT && !omitFeatureRay ? 2u : 0u;
         std::memcpy(&cfg.padding1, &routeAperture, 4);
         bool projection = pipelines == math && cfg.stage == 2u, batch = projection && cfg.rows > 1u;
         if (projection && attentionBackend==6u && (cfg.index==2u || cfg.index==5u) && projectGeometryAttention(c,cfg,target))
@@ -939,11 +1004,12 @@ public:
         VkPipeline selected = projection ? matrixProjection[cfg.index - 2u][batch ? 1u : 0u] : pipelines[cfg.stage];
         if (quantization == 4u && projection && cfg.index == 2u)
             selected = outputPipelines[cfg.layer][batch ? 1u : 0u];
-        if (cfg.rows >= 8u && wideCooperative && pipelines == math && cfg.stage == 21u)
+        const bool useFastState = !RT_OP_STATE && cfg.rows >= 8u && wideCooperative && pipelines == math && cfg.stage == 21u;
+        if (useFastState)
             selected = fastState;
         bindCompute(c, selected, target ? target : layerSets[cfg.layer]);
         vkCmdPushConstants(c, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cfg), &cfg);
-        if (cfg.rows >= 8u && wideCooperative && pipelines == math && cfg.stage == 18u && cooperativeAuxiliary[cfg.layer][0])
+        if (!RT_OP_STATE && cfg.rows >= 8u && wideCooperative && pipelines == math && cfg.stage == 18u && cooperativeAuxiliary[cfg.layer][0])
         {
             for (auto handle : cooperativeAuxiliary[cfg.layer])
             {
@@ -966,7 +1032,7 @@ public:
             sync(c);
             return;
         }
-        if (cfg.rows >= 8u && wideCooperative && pipelines == math && cfg.stage == 21u)
+        if (useFastState)
         {
             vkCmdDispatch(c, 4u, MODEL_STATE_HEADS, 1u);
             sync(c);
@@ -1023,7 +1089,16 @@ public:
         uint32_t dx = cooperative ? (x + matrixChannelTile / 4u - 1u) / (matrixChannelTile / 4u) : x, dy = cooperative ? (y + 255u) / 256u : batch ? (y + matrixBatchRows - 1u) / matrixBatchRows
                                                                                                                                                    : y;
         vkCmdDispatch(c, dx, dy, z);
-        sync(c);
+        // These layer kernels feed compute shaders only. History builds,
+        // copies, debug snapshots and indirect dispatches retain their own
+        // barriers. The final normalization can feed a transfer.
+        bool computeOnly = pipelines == math &&
+            ((cfg.stage == 1u && cfg.index < 2u) || cfg.stage == 14u || cfg.stage == 15u ||
+             (cfg.stage >= 18u && cfg.stage <= 21u));
+        if (RT_RESIDENT_OPTIMIZED && attentionBackend == 6u && geometricMLP && computeOnly)
+            syncCompute(c);
+        else
+            sync(c);
 
         endRT(c, query);
     }
@@ -1208,10 +1283,18 @@ public:
         vkCmdDispatch(c, uint32_t(valueGroups), 1u, 1u);
         sync(c);
     }
+    // A compute-to-compute dependency orders the next shader, but a
+    // timestamp at the end of a measured phase also needs its last
+    // workgroup to have completed. Pay the phase barrier only in profiles.
+    void completedTimestamp(VkCommandBuffer c, uint32_t at)
+    {
+        sync(c);
+        vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, e.timestamps, at);
+    }
     void mark(VkCommandBuffer c, ResidentConfig cfg, uint32_t at)
     {
         if (cfg.debug == 2)
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, e.timestamps, 2 + cfg.step * (depth * 7 + 4) + cfg.layer * 7 + at);
+            completedTimestamp(c, 2 + cfg.step * (depth * 7 + 4) + cfg.layer * 7 + at);
     }
     void setup()
     {
@@ -1356,7 +1439,7 @@ public:
             }
             if (attentionBackend == 6u)
             {
-                executeGeometryAttention(c,cfg);
+                if (!tensorAttention(c, cfg)) executeGeometryAttention(c,cfg);
                 mark(c,cfg,3);mark(c,cfg,4);mark(c,cfg,5);
             }
             else if (attentionBackend >= 2u)
@@ -1526,7 +1609,7 @@ public:
     void wordMark(VkCommandBuffer c, ResidentConfig cfg, uint32_t at)
     {
         if (cfg.debug == 2u)
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, e.timestamps, 2u + cfg.step * (depth * 7u + 4u) + depth * 7u + at);
+            completedTimestamp(c, 2u + cfg.step * (depth * 7u + 4u) + depth * 7u + at);
     }
     void wordTrace(VkCommandBuffer c, ResidentConfig cfg)
     {
@@ -1554,6 +1637,7 @@ public:
             wordResult = e.buffer(fullWordResultWords * sizeof(uint32_t),
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+            if (replyTree) replyTree->rebind(control, wordResult);
         }
         for (uint32_t l = 0; l < depth; ++l)
             bind(layerSets[l], false, l);
@@ -1619,18 +1703,25 @@ public:
         std::cout.flush();
         outboundBytes += bytes.size();
     }
-    void prepareBoundary(const std::shared_ptr<SharedHistoryCache::Entry> &entry, const std::vector<SharedHistoryCache::Key> &keys)
+    void prepareBoundary(const std::shared_ptr<SharedHistoryCache::Entry> &entry, const std::vector<SharedHistoryCache::Key> &keys,
+                         const std::vector<std::shared_ptr<SharedHistoryCache::Block>> &inherited)
     {
         initializeMarker(entry->snapshot, false);
         for (uint32_t first = 0; first < entry->input.size(); first += SharedHistoryCache::blockTokens)
         {
             uint32_t n = std::min(SharedHistoryCache::blockTokens, uint32_t(entry->input.size()) - first);
             auto identity = keys[first + n];
-            auto block = sharedHistory->blocks[identity].lock();
+            // Equal token prefixes can have different K/V bytes when a Tensor
+            // panel, a scalar tail or a different attention kernel produced them.
+            // Only reuse complete blocks from the actual attached snapshot.
+            size_t index = first / SharedHistoryCache::blockTokens;
+            auto block = RT_SHADER_TENSOR ? (index < inherited.size() && inherited[index] && inherited[index]->count == n ? inherited[index] : nullptr)
+                                   : sharedHistory->blocks[identity].lock();
             if (!block)
             {
                 block = std::make_shared<SharedHistoryCache::Block>(e, first, n);
-                sharedHistory->blocks[identity] = block;
+                if (!RT_SHADER_TENSOR)
+                    sharedHistory->blocks[identity] = block;
             }
             entry->blocks.push_back(block);
         }
@@ -1785,7 +1876,14 @@ public:
             hit = sharedHistory->find(ids, keys);
         }
         uint32_t reused = hit ? uint32_t(hit->input.size()) : 0u;
+        auto nextLiveHistory = hit ? hit->blocks : decltype(liveHistoryBlocks){};
         bool addressHit = hit && reused == count && hit->addressReady && hit->stops == stops;
+        // An exact repeated request may traverse the reply tree right back
+        // to the live endpoint. Keep the field and K/V there until a miss
+        // tells us which snapshot is actually needed.
+        const bool keepEndpoint = attentionBackend == 6u && addressHit && gpuFieldReady && !attentionDiagnosticDirty &&
+                                  gpuFieldPosition > count && gpuFieldPosition <= capacity && cachedPrefix == ids;
+        deferredPrefix = keepEndpoint ? hit : nullptr;
         // A matched boundary carries the saved K/V and optical field, so only
         // the suffix is new computation.
         uint32_t rows = count - reused, rebuildTokens = 0u;
@@ -1803,7 +1901,7 @@ public:
             auto entry = sharedHistory->reserve(ids, count, 17u, keys[count]);
                 if (entry)
                 {
-                    prepareBoundary(entry, keys);
+                    prepareBoundary(entry, keys, nextLiveHistory);
                     pending[count] = entry;
                 }
         }
@@ -1836,7 +1934,6 @@ public:
             prepareStaticAttentionClassScene();
         }
         prepareAttentionClassAttachment(hit, sameLiveClasses);
-        auto nextLiveHistory = hit ? hit->blocks : decltype(liveHistoryBlocks){};
         if (attentionBackend >= 2u && rows)
         {
             uint32_t activeRows = std::min(count, workRows);
@@ -1847,7 +1944,10 @@ public:
         vkCmdResetQueryPool(c, e.timestamps, 0, queryCount);
         vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, e.timestamps, 0);
         if (hit)
-            attachBoundary(c, hit);
+        {
+            if (!keepEndpoint)
+                attachBoundary(c, hit);
+        }
         else
         {
             resetAttentionClassPending();
@@ -1898,7 +1998,7 @@ public:
         }
         if (cacheEnabled && !addressHit)
             capturePath(c, count, 64u);
-        vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, e.timestamps, 1);
+        completedTimestamp(c, 1u);
         copy(c, control, 32, 0);
         size_t bytes = 32;
         if (capture)
@@ -1921,7 +2021,8 @@ public:
         if (stats[3])
             throw std::runtime_error("Resident prefix optical error " + std::to_string(stats[3]));
         attentionClassRestoreCopies.clear();
-        liveHistoryBlocks = std::move(nextLiveHistory);
+        if (!keepEndpoint)
+            liveHistoryBlocks = std::move(nextLiveHistory);
         prefixTokens = count;
         currentGenerated.clear();
         if (replyTree)
@@ -1934,8 +2035,9 @@ public:
                 pathAddress = hit->address;
             else
                 std::memcpy(&pathAddress, static_cast<char *>(readback->map) + bytes, sizeof(pathAddress));
+            prefixAddress = pathAddress.key;
         }
-        if (cacheEnabled)
+        if (cacheEnabled && !keepEndpoint)
         {
             gpuFieldAddress = pathAddress;
             gpuFieldPosition = count;
@@ -2035,7 +2137,12 @@ public:
         auto input = cachedPrefix;
         input.insert(input.end(), currentGenerated.begin(), currentGenerated.end());
         auto keys = SharedHistoryCache::identities(input, cacheEpoch);
-        return sharedHistory->find(input, keys, minimum);
+        auto hit = sharedHistory->find(input, keys, minimum);
+        // A plain prefill of the same token string may have used a different
+        // Tensor panel. Only resume a continuation of this exact field.
+        if (RT_SHADER_TENSOR && hit && (hit->replayPrefix != prefixTokens || hit->replayOrigin != prefixAddress))
+            return {};
+        return hit;
     }
     void materializeCachedState(VkCommandBuffer &c, const std::shared_ptr<SharedHistoryCache::Entry> &boundary)
     {
@@ -2049,6 +2156,11 @@ public:
             restoreSnapshot(c, liveMarker);
             stateCursor = uint32_t(currentGenerated.size());
             return;
+        }
+        else if (deferredPrefix)
+        {
+            attachBoundary(c, deferredPrefix);
+            liveHistoryBlocks = deferredPrefix->blocks;
         }
         for (uint32_t i = stateCursor; i < currentGenerated.size(); i++)
         {
@@ -2085,7 +2197,9 @@ public:
             auto entry = sharedHistory->reserve(ids, tokens, 2u, keys[tokens]);
             if (entry)
             {
-                prepareBoundary(entry, keys);
+                prepareBoundary(entry, keys, liveHistoryBlocks);
+                entry->replayPrefix = prefixTokens;
+                entry->replayOrigin = prefixAddress;
                 auto c = e.command();
                 begin(c);
                 saveBoundary(c, entry, 0u, liveHistoryBlocks);
@@ -2122,7 +2236,10 @@ public:
         std::array<double, 10> parts{};
         std::array<double, 4> rtParts{};
         std::array<double, 2> detectorTiming{};
-        bool probe = cacheEnabled && debug != 1u && debug != 2u;
+        const bool replay = cacheEnabled && debug != 1u && debug != 2u;
+        using Lookup = ReplyTreeCache::Lookup;
+        const auto lookup = replay ? replyTree->lookup(absolutePosition, pathAddress) : Lookup::Absent;
+        const bool probe = lookup != Lookup::Absent;
         if (probe)
         {
             auto c = e.command();
@@ -2130,8 +2247,15 @@ public:
             vkCmdResetQueryPool(c, e.timestamps, 0, 2);
             vkCmdResetQueryPool(c, rtTimestamps, 0, 2);
             vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, e.timestamps, 0);
+            // Include deferred BVH maintenance in cacheGPU, but measure
+            // the traversal and verification alone in cacheRT.
+            // The existing tree can also reach new successors via verified
+            // links. Unrelated appends do not force a refit of a hot root.
+            if (lookup == Lookup::Pending)
+                replyTree->publish(c);
             vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, rtTimestamps, 0);
-            replyTree->probe(c, pathAddress, absolutePosition, count);
+            replyTree->probePublished(c, pathAddress, absolutePosition, count);
+            sync(c);
             vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, rtTimestamps, 1);
             vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, e.timestamps, 1);
             copy(c, control, 32, 0);
@@ -2165,7 +2289,11 @@ public:
             std::copy_n(result + 76, 8, pathAddress.key.begin());
             std::copy_n(result + 84, 2, pathAddress.chart.begin());
         }
-        uint32_t remaining = std::min(count - cachedCount, probe ? 1u : count);
+        uint32_t remaining = replay ? replyTree->missRun(absolutePosition, count - cachedCount) : count;
+        // A published chain may end at an unlinked pending transition.
+        // Return the verified prefix so the next packet publishes and retries.
+        if (remaining && cachedCount && replyTree->lookup(absolutePosition, pathAddress) == Lookup::Pending)
+            remaining = 0u;
         if (remaining && (!probe || header[2]))
         {
             // A validated result-path hit consumes its cached output and
@@ -2204,7 +2332,7 @@ public:
             sync(c);
             uint32_t recoverCursor = boundary ? uint32_t(boundary->input.size()) - prefixTokens : stateCursor;
             restoreTokens = currentFieldMatches() ? 0u : uint32_t(currentGenerated.size()) - recoverCursor;
-            if (stateCursor != currentGenerated.size())
+            if (deferredPrefix || stateCursor != currentGenerated.size())
             {
                 recoveryRecorded = true;
                 restoredCheckpoint = bool(boundary) || currentFieldMatches();
@@ -2213,6 +2341,7 @@ public:
                 bool recorded = recordRT;
                 recordRT = false;
                 materializeCachedState(c, boundary);
+                deferredPrefix.reset();
                 recordRT = recorded;
                 capturePath(c, absolutePosition, 64u, &pathAddress.key);
                 vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, rtTimestamps, RT_RECOVERY_QUERY + 1u);
@@ -2235,8 +2364,7 @@ public:
                 sync(c);
                 replyTree->record(c, startAddress, firstPosition, remaining, cachedCount);
             }
-            vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, e.timestamps, 1);
-            sync(c);
+            completedTimestamp(c, 1u);
             copy(c, control, 32, 0);
             copy(c, wordResult, 256, 32, 528u * 4u);
             copy(c, featureWork, 8, 288, (featureGlobal() + 8u) * 4u);
@@ -2276,12 +2404,11 @@ public:
             stateCursor = uint32_t(currentGenerated.size());
             if (cacheEnabled)
             {
-                if (emitted)
-                    std::memcpy(&pathAddress, static_cast<char *>(readback->map) + 308u + (debug == 1u ? MODEL_D * 4u : 0u) + (emitted - 1u) * sizeof(pathAddress), sizeof(pathAddress));
+                auto *successors = static_cast<char *>(readback->map) + 308u + (debug == 1u ? MODEL_D * 4u : 0u);
+                pathAddress = replyTree->commit(firstPosition, emitted, startAddress, successors);
                 gpuFieldAddress = pathAddress;
                 gpuFieldPosition = absolutePosition;
                 gpuFieldReady = true;
-                replyTree->commit(emitted);
             }
             if (debug == 2u)
             {
@@ -2423,8 +2550,7 @@ public:
         word(c, cfg);
         cfg.stage = 5;
         launch(c, ray, cfg, MODEL_D / 256u, 256);
-        vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, e.timestamps, 1);
-        sync(c);
+        completedTimestamp(c, 1u);
         size_t bytes = 32;
         copy(c, control, 32, 0);
         copy(c, wordResult, 16, bytes);
@@ -2470,6 +2596,10 @@ public:
                                               (words ? words->scratchBytes() : 0u) + lenses->scratchBytes() + scalars->scratchBytes() + (mlpSurfaces ? mlpSurfaces->scratchBytes() : 0u) + (features ? features->scratchBytes() : 0u),
                                              hits->size, featureWork->size, workRows, uint64_t(detector == key), geometry->size + paths->size + baseChart->size, 0u, sharedHistory ? sharedHistory->snapshotBytes() : 0u, sharedHistory ? sharedHistory->blockBytes() : 0u, sharedHistory ? sharedHistory->directory->sceneBytes() : 0u, sharedHistory ? sharedHistory->size() : 0u, sharedHistory ? sharedHistory->evictions : 0u, mlpSurfaces ? mlpSurfaces->sceneBytes() : 0u, mlpSurfaces ? mlpSurfaces->count : 0u, attentionBackend, attentionBlock, attentionReceipts->size, attentionProducerDispatches, attentionMergeDispatches, attentionPlannedRays, attentionCoveredTerms, attentionReportedRecords, attentionClassRays, attentionClassBuilds, attentionClassBytes(), attentionClassScene ? attentionClassScene->sceneBytes() : 0u, attentionClassSlots, attentionClassPeakSceneBytes, attentionClassReleases, attentionSplitSubmissions});
         append(output, attentionClassResourceDetails());
+        append(output, std::vector<uint64_t>{replyTree ? replyTree->publications : 0u,
+                                             replyTree ? replyTree->rebuiltTiles : 0u,
+                                             replyTree ? replyTree->refittedTiles : 0u,
+                                             replyTree ? replyTree->unpublished : 0u});
         reply(output);
     }
     void codecCheck(uint32_t count)
@@ -2518,7 +2648,7 @@ public:
         sync(c);
         ResidentConfig cfg{2, count, layer, 0, 0, 0, 3, capacity, depth, 4, 0, 0};
         executeMLP(c, cfg);
-        vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, e.timestamps, 4u);
+        completedTimestamp(c, 4u);
         Engine::barrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         copy(c, state, size_t(count) * MODEL_D * 4u, 0);
@@ -2630,8 +2760,15 @@ int main(int argc, char **argv)
         if (matrixRows != 4u && matrixRows != 8u && matrixRows != 16u)
             throw std::runtime_error("Matrix row tile requires 4, 8 or 16 tokens");
         Resident model(engine, argv[1], argv[2], argc <= 4 || std::stoul(argv[4]) != 0, sparse, aperture, wordTile, argc > 5 && std::string(argv[5]) == "rt_full", featureTile, readoutUnroll, readoutWords, prefillBatch, matrixRows);
-        uint32_t hello[5]{0x5254523a, model.depth, model.blocks, model.middle, model.quantization | (model.wideCooperative ? 256u : 0u) | (model.attentionBackend >= 2u ? 512u : 0u) | ((model.attentionBackend == 2u || model.attentionBackend == 4u || model.attentionBackend == 5u) ? 2048u : 0u) | (model.attentionBackend == 1u ? 1024u : 0u) | (!model.rtTransmissionMLP&&!model.geometricMLP ? 4096u : 0u) | (model.geometricMLP ? 524288u : 0u) | (model.attentionBackend==6u ? 1048576u : 0u) | (model.nvfp4Table ? 2097152u : 0u) | (RT_RESIDENT_OPTIMIZED ? 4194304u : 0u) | (model.geometryQueryStatsEnabled ? 8388608u : 0u)};
+        uint32_t hello[5]{0x5254523a, model.depth, model.blocks, model.middle, model.quantization | (model.wideCooperative ? 256u : 0u) | (model.attentionBackend >= 2u ? 512u : 0u) | ((model.attentionBackend == 2u || model.attentionBackend == 4u || model.attentionBackend == 5u) ? 2048u : 0u) | (model.attentionBackend == 1u ? 1024u : 0u) | (!model.rtTransmissionMLP&&!model.geometricMLP ? 4096u : 0u) | (model.geometricMLP ? 524288u : 0u) | (model.attentionBackend==6u ? 1048576u : 0u) | (model.nvfp4Table ? 2097152u : 0u) | (RT_RESIDENT_OPTIMIZED ? 4194304u : 0u) | (model.geometryQueryStatsEnabled ? 8388608u : 0u) | (model.pairPlanes ? 16777216u : 0u)};
         hello[4] |= (model.detectorOrdered ? 131072u : 0u);
+        hello[4] |= uint32_t(RT_FUSION) << 25u;
+        hello[4] |= uint32_t(model.nvfp4UnpackPairs) << 27u;
+        hello[4] |= uint32_t(bool(model.leafScene)) << 13u;
+        hello[4] |= uint32_t(RT_CACHED_TREE && model.pairPlanes) << 28u;
+        hello[4] |= uint32_t(RT_SHADER_TENSOR) << 29u;
+        hello[4] |= uint32_t(model.tensorTiles[0].single != VK_NULL_HANDLE) << 30u;
+        hello[4] |= uint32_t(RT_SHADER_TENSOR && model.prefillScratchAttention) << 31u;
         std::cout.write(reinterpret_cast<char *>(hello), 20);
         std::cout.flush();
         uint32_t op;
@@ -2647,6 +2784,7 @@ int main(int argc, char **argv)
                 model.prefixReady = false;
                 model.stableReady = false;
                 model.gpuFieldReady = false;
+                model.deferredPrefix.reset();
                 if (model.opticalPath)
                     model.opticalPath->invalidateHistory();
                 model.resetAttentionClassPending();
@@ -2677,8 +2815,6 @@ int main(int argc, char **argv)
                 model.attentionStatistics(count);
             else if (op == 19)
                 model.geometryStatistics();
-            else if (op == 20)
-                model.geometryBench(count, debug);
             else
                 throw std::runtime_error("Unknown resident operation");
         }

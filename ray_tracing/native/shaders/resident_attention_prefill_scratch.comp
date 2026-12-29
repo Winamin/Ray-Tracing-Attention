@@ -64,8 +64,12 @@ f16vec4 decodeContentVector(const in HistoryRecord record, const in uint bc[2], 
 bool received(uint row, uint history) {
     if (row >= cfg.rows || history >= cfg.capacity)
         return false;
+#if RT_SHADER_TENSOR
+    return history <= absolute(row);
+#else
     uint global = historyBase() + history, time = absolute(row), age = slots[global].x;
     return age <= time && time - age < cfg.capacity && hits[row * (cfg.capacity + 1u) + 1u + time - age] == global;
+#endif
 }
 float maskScore(const in uint r, const in uint c, const in float value, const in uint firstRow,
                 const in uint firstHistory) {
@@ -138,13 +142,23 @@ void main() {
     uint available = min(absolute(min(cfg.rows - 1u, firstRow + BR - 1u)) + 1u, cfg.capacity);
     for (uint firstHistory = 0u; firstHistory < available; firstHistory += BC) {
         bool staged = stagedHistoryReady(firstHistory);
+#if RT_SHADER_TENSOR
+        // Only submitted in the same command buffer as the slot validator.
+        // Avoid compiling a second, unneeded inline K/V decoder.
+        if (!staged) {
+            if (lane == 0u) atomicOr(control[3], 32u);
+            return;
+        }
+#endif
         coopmat<float16_t, gl_ScopeWorkgroup, DH, BC, gl_MatrixUseB> addresses;
-        if (staged)
-            coopMatLoadTensorNV(addresses, prefillDecoded, 0,
-                                sliceTensorLayoutNV(stagedLayout, firstHistory, BC, stagedHead, DH), transpose);
-        else
+#if !RT_SHADER_TENSOR
+        if (!staged)
             coopMatLoadTensorNV(addresses, keyGeometry, historyBase() * (HISTORY_RECORD_BYTES / 8u),
                                 sliceTensorLayoutNV(historyLayout, firstHistory, BC, 0, DH), transpose, ADDRESS_DECODE);
+        else
+#endif
+            coopMatLoadTensorNV(addresses, prefillDecoded, 0,
+                                sliceTensorLayoutNV(stagedLayout, firstHistory, BC, stagedHead, DH), transpose);
         coopmat<float, gl_ScopeWorkgroup, BR, BC, gl_MatrixUseAccumulator> scores =
             coopmat<float, gl_ScopeWorkgroup, BR, BC, gl_MatrixUseAccumulator>(0.0);
         scores = coopMatMulAdd(q, addresses, scores);
@@ -163,12 +177,14 @@ void main() {
         coopmat<float16_t, gl_ScopeWorkgroup, BR, BC, gl_MatrixUseA> amplified =
             coopmat<float16_t, gl_ScopeWorkgroup, BR, BC, gl_MatrixUseA>(energy);
         coopmat<float16_t, gl_ScopeWorkgroup, BC, DH, gl_MatrixUseB> content;
-        if (staged)
-            coopMatLoadTensorNV(content, prefillDecoded, cfg.capacity * RT_GQA_WIDTH,
-                                sliceTensorLayoutNV(stagedLayout, firstHistory, BC, stagedHead, DH));
-        else
+#if !RT_SHADER_TENSOR
+        if (!staged)
             coopMatLoadTensorNV(content, keyGeometry, historyBase() * (HISTORY_RECORD_BYTES / 8u),
                                 sliceTensorLayoutNV(historyLayout, firstHistory, BC, 0, DH), CONTENT_DECODE);
+        else
+#endif
+            coopMatLoadTensorNV(content, prefillDecoded, cfg.capacity * RT_GQA_WIDTH,
+                                sliceTensorLayoutNV(stagedLayout, firstHistory, BC, stagedHead, DH));
         signal = coopMatMulAdd(amplified, content, signal);
     }
     coopMatPerElementNV(reference, reference, recordReference, firstRow);

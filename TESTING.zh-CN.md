@@ -1,70 +1,40 @@
-# 测试与实测
+# 正确性与实验设计
 
-[项目介绍](README.zh-CN.md) · [English](TESTING.md)
+[首页](README.zh-CN.md) · [English](TESTING.md) · [算子分工](README.zh-CN.md#七个可选算子) · [论文与实现](docs/paper/attention_sources.md)
 
-## rt_function NVFP4 实测
+旧实验套件已撤下。下文区分现有正确性检查与待实施的实验方案。当前没有按新方案采集的性能结果。
 
-QwenPaw-Flash-9B NVFP4，RTX 5060 Ti，驱动 621.47；Attention 和 MLP 均为 `rt_function`，24-token prefill、16-token 生成，关闭缓存。取首轮之后三次重放的中位数；请求吞吐包含预填充与生成。
+## 现有正确性检查
 
-| 指标 | `rt_function` |
-|---|---:|
-| GPU 预填充（ms） | 232.99 |
-| GPU 解码（token/s） | 46.81 |
-| 请求吞吐（token/s） | 26.71 |
-
-各次运行生成序列一致。此表记录速度与生成行为，未提供语言质量评测。
-
-将资产路径替换为已编译 NVFP4 模型后运行：
+[tests/test_rt_operators.py](tests/test_rt_operators.py) 中的 CPU 检查覆盖开关解析、64 个嵌入码对、逆平方根插值修正和词表比较的有序字映射。CI 默认只运行不依赖模型的检查。
 
 ```powershell
-rt-chat --asset "path/to/compiled-nvfp4/optical_model.bin" --backend rt_function --mantissa rt `
-    --capacity 512 --prefill-batch 512 --prefill-matrix-rows 8 --batch 16 --max-tokens 16 `
-    --no-cache --no-stream --no-live --no-log --json --benchmark 3 --prompt "用三句话解释为什么三角形求交可以代替乘法。"
+python -m unittest discover -s tests
 ```
 
-`--no-cache` 排除回复重放；`--profile` 可查看阶段耗时。`--mantissa` 默认为 `shader`；上面的命令显式设为 `rt`，复现表中的尾数三角形路径。两种尾数后端的 Attention、MLP 与 LM Head 均为 `rt_function`。2026-12-16 的 RT / Shader 对照记录与原始数据保留在本地基准资料中。
+只有设置 `RT_TEST_MODEL` 指向本地分块 NVFP4 模型目录时，才会启用额外的 Vulkan 正确性检查。它们分别核对相同算子设置下的两种叶表示、嵌入与词表选择的离散结果，以及跨预填充批次边界时的状态。逐位比较仅约束指定输入与路径。`all` 会改变部分运算的舍入，不能据此要求它与 `none` 整体逐位相等。
 
-独立算术调试入口为 `ray_tracing.runtime.rt_function_runtime.RTFunctionRuntime`，原生参数为 `--rt-function-worker`。使用 `--query-stats`（或 `RT_QUERY_STATS=1`）可开启累计算术与历史查询计数；性能测量时保持关闭。
+## 新实验方案
 
-## Shader FP16 选项
+**核心问题**是控制输入和算术规则后，键分组、投影树与单个求交算子各自怎样影响结果与开销。先验证实际派发与参考结果，再采集延迟。以下矩阵描述待实现的实验，当前检查不产生这些指标。
 
-`--shader-fp16`（`RT_SHADER_FP16=1`，旧名 `RT_FP16`）把 NVFP4 组内积切换到 shader FP16 算术。在 RTX 5060 Ti 上对 Qwen3.5-2B NVFP4（`--mantissa rt`）的主机验证结果：
+| 问题 | 固定项与变量 | 主要观察量 |
+|---|---|---|
+| 键复用何时有效 | 固定查询、可见长度和各位置的值，构造全相同、成簇重复、交错重复、全不同的量化键包。另覆盖窗口回绕与代表过期 | 可见位置数、不同键数、含代表的八位置段数、实际点积数、分母及逐通道误差 |
+| 每行建树的代价 | 固定 `rt_function`、`ray`、RT 尾数、FP32、优化开启和 `--rt-ops none`。只换 `direct`、`cached`、`geometric`，分别覆盖可用形状和回退形状 | 建表、加速结构构建与同步、取值、归约、峰值显存及完整投影延迟 |
+| 哪个算子影响结果 | 固定 `cached`，以 `none` 分别对比七个单开配置，再看 `qk,pv`、`embedding,norm,rope` 和 `all`。在 `geometric` 上复核交互 | 各层首个差异、最大绝对误差、相对二范数误差、首选词元变化和前两名分差 |
+| 递推与完整注意力有何差别 | 分层记录实际类型，按相同的输入词元序列推进。在 7、8、9 行附近检查协作路径切换，在 31、32、33 行附近检查分批 | 递推状态误差随步数的变化、每层耗时、回退原因及覆盖率 |
+| 端到端是否受益 | 同一模型与输入，在匹配的推理设置下分别记录标准后端、可用的协作矩阵后端和以上 RT 路径 | 冷启动、热预填充、首词元延迟、稳态每步解码延迟和显存峰值，分开报告 |
 
-| 检查项 | 结果 |
-|---|---|
-| 12 token 贪心输出 | 与 FP32/SHADER 基线完全一致 |
-| MLP 输出差异 | relative L2 ≈ 0.11%，最大绝对误差 ≈ 1.7e-5 |
-| 逐层 prefill 漂移 | relative L2 ≈ 0.8% |
-| Attention 诊断 | 无变化 |
-| 关闭 `--shader-fp16` 的构建 | 与修改前基线逐位一致 |
+### 数值参照与输入
 
-FP16 路径在每组 16 项内积结束后转回 FP32，再应用 UE4M3 尺度；`|v| >= 8192` 的 tile 走范围安全的 FP32 路径。设备需支持 Vulkan `shaderFloat16`。Adreno 750 上该选项的速度尚未测量。
+- 按模型文件摘要、导出参数、词元 ID、生成策略与种子冻结输入。把合成键包和自然文本分开，按提示长度与重复率分组。完整历史与环形窗口都要覆盖。
+- 从相同的量化包解码，在 CPU 用 FP64 逐位置计算注意力，保留八位查询有效数规则。另以未舍入查询评估量化影响。对离散查表和同分判序要求精确一致。对连续量同时记录绝对误差和相对二范数误差，参照范数为零时仅报告绝对误差。
+- 先用固定后续词元逐步比较状态，避免第一处分叉改变后续输入。自由生成单独记录首处分叉及对应分差。预先按原语误差界和数据范围设置容差，保留未通过和回退样本。
 
-## Android / Adreno 750
+### 采集与发布
 
-Qwen3.5-2B NVFP4 已在小米 14 Ultra（Adreno 750，Android 17，Vulkan 1.3.128，驱动 `V@0762.49`）上验证 `shader` 与 `rt` 两种尾数路径。设备能力与驱动适配细节见 [Adreno 750 记录](docs/architecture/adreno750.md)。
-
-| 指标 | 结果 |
-|---|---|
-| Worker 初始化 | ≈ 78 s |
-| 5-token prefill（GPU） | 175 ms |
-| 12-token decode | 1799 ms（≈ 6.7 token/s） |
-| 12 token 贪心输出 | 与主机 RTX、llama.cpp 参考一致 |
-| RT 尾数查询计数 | prefill 后 7,476,014；12 token 后 28,424,027 |
-
-依赖 32-lane 假设的旧版分组 Attention 与透射 MLP shader 不在 Adreno 已验证路径内。
-
-## 源码与打包检查
-
-以下命令与仓库 CI 一致，用于检查语法、入口和打包：
-
-```powershell
-python -m pip install ".[compiler,dev]"
-python -m compileall -q ray_tracing
-rt-compile --help
-rt-build --help
-rt-chat --help
-python -m build
-```
-
-硬件推理结果按上面的运行命令复现；语法与打包检查不验证 GPU 数值或生成质量。
+1. 保存版本、设备、驱动、功耗和时钟条件、模型摘要、构建指纹、算子集、工作区、缓存策略和实际派发路径。不可用的后端单列。
+2. 分开记录构建、初始化、预填充与解码。关闭回复重放，固定上下文与生成长度，预热后以随机次序做同输入配对。预先确定样本数和停止规则，保留每轮原始样本。
+3. 计数单独采集，记录各阶段前后差值。`geometric_leaf_hits` 已计入 `arithmetic_queries`。不以射线数推算 RT Core 时间。只有具备相应硬件计数器时才报告单元利用率。
+4. 延迟报告中位数、P95 与配对差值的 95% 置信区间，注明样本量与区间算法。按设备、模型、输入形状和回退状态拆分，公开输入清单、原始记录、失败样本及统计脚本后再更新论文。

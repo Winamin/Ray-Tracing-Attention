@@ -6,6 +6,54 @@ uint originalToDetector(uint axis) {
     return local < RT_ROTARY_DIM ? axis - local + (local % (RT_ROTARY_DIM / 2u)) * 2u + local / (RT_ROTARY_DIM / 2u)
                                  : axis;
 }
+#ifdef RT_SHADER_TENSOR_PACK
+// One workgroup per row. The geometry input table is idle during GEMM.
+// A power-of-two row scale keeps FP16 packing safe for large activations.
+layout(std430, binding = 56) buffer TensorScales { float rowScale[]; };
+shared uint largest;
+vec2 tensorInput(uint row, uint axis, bool rotate) {
+    if (cfg.index == 0u)
+        return vec2(normalized[row * D + axis], normalized[row * D + axis + 1u]);
+    if (cfg.index == 1u) {
+        uint a = rotate ? originalToDetector(axis) : axis;
+        uint b = rotate ? originalToDetector(axis + 1u) : axis + 1u;
+        return vec2(detector[row * A + a], detector[row * A + b]);
+    }
+    return vec2(feedForward[row * W + axis], feedForward[row * W + axis + 1u]);
+}
+
+void main() {
+    uint cols = cfg.checkpoint, row = gl_WorkGroupID.x, lane = gl_LocalInvocationIndex;
+    uint base = row * (cols / 2u);
+    if (row >= cfg.rows) {
+        for (uint i = lane; i < cols / 2u; i += gl_WorkGroupSize.x) wordDecoded[base + i] = 0.0;
+        return;
+    }
+    bool rotate = cfg.index == 1u && coefficientMode(parameters[blockBase() + 14u]) == 4u;
+    if (lane == 0u) largest = 0u;
+    barrier();
+    uint top = 0u;
+    for (uint i = lane; i < cols / 2u; i += gl_WorkGroupSize.x) {
+        uvec2 mag = floatBitsToUint(tensorInput(row, i * 2u, rotate)) & 0x7fffffffu;
+        top = max(top, max(mag.x, mag.y));
+    }
+    top = subgroupMax(top);
+    if (subgroupElect()) atomicMax(largest, top);
+    barrier();
+    // Map an ordinary nonzero row maximum to [4096,8192). Keep the
+    // scale and reciprocal normal even for zeros and tiny inputs.
+    int shift = largest == 0u ? 0 : clamp(int(largest >> 23u) - 139, -126, 115);
+    if (lane == 0u) {
+        if (largest >= 0x7f800000u) atomicOr(control[3], 8192u | 8u);
+        rowScale[row] = uintBitsToFloat(uint(127 + shift) << 23u);
+    }
+    float factor = uintBitsToFloat(uint(127 - shift) << 23u);
+    for (uint i = lane; i < cols / 2u; i += gl_WorkGroupSize.x) {
+        vec2 v = tensorInput(row, i * 2u, rotate);
+        wordDecoded[base + i] = uintBitsToFloat(packHalf2x16(v * factor));
+    }
+}
+#else
 void main() {
     uint cols = cfg.index == 0u ? D : cfg.index == 1u ? (parameters[blockBase() + 26u] == 1u ? Q : S) : FEATURE_WIDTH;
     uint pair = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 128u + gl_LocalInvocationID.x;
@@ -30,3 +78,4 @@ void main() {
         value = vec2(feedForward[row * W + axis], feedForward[row * W + axis + 1u]);
     wordDecoded[pair] = uintBitsToFloat(packHalf2x16(value));
 }
+#endif
