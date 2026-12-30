@@ -13,7 +13,7 @@ if __package__:
     from .formatting import mib, number, rate
     from .session import ChatSession, HELP, MAX_TOKENS
     from .prompt_encoder import LocalPromptEncoder
-    from .settings import default_model, LOCAL, BACKENDS, RT_TREE_MODES, configure_environment, add_rt_operators
+    from .settings import default_model, available_models, LOCAL, BACKENDS, RT_TREE_MODES, configure_environment, add_rt_operators
     from .resident_runtime import ResidentRuntime
     from .telemetry import EventLog, GpuMonitor
 else:
@@ -21,12 +21,9 @@ else:
     from formatting import mib, number, rate
     from session import ChatSession, HELP, MAX_TOKENS
     from prompt_encoder import LocalPromptEncoder
-    from settings import default_model, LOCAL, BACKENDS, RT_TREE_MODES, configure_environment, add_rt_operators
+    from settings import default_model, available_models, LOCAL, BACKENDS, RT_TREE_MODES, configure_environment, add_rt_operators
     from resident_runtime import ResidentRuntime
     from telemetry import EventLog, GpuMonitor
-
-ACTIVE_OUTPUT = default_model()
-DEFAULT_MODEL = ACTIVE_OUTPUT
 
 
 def bounded_int(value, low, high):
@@ -42,7 +39,7 @@ def positive_int(value):
 
 def parser():
     p = argparse.ArgumentParser(prog="rt-chat", description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    p.add_argument("--asset", type=Path, default=ACTIVE_OUTPUT / "optical_model.bin")
+    p.add_argument("--asset", type=Path, default=default_model() / "optical_model.bin")
     p.add_argument("--model", type=Path, help="分词器目录；默认使用 RT 资产目录中的分词器")
     source = p.add_mutually_exclusive_group()
     source.add_argument("--prompt", help="单次提示；- 从 stdin 读取全文")
@@ -137,8 +134,10 @@ def main(argv=None):
     start = time.perf_counter()
     try:
         if not args.asset.is_file():
-            raise FileNotFoundError(f"RT 资产不存在：{args.asset}")
-        encoder_dir = args.model or (args.asset.parent if (args.asset.parent / "tokenizer.json").exists() else DEFAULT_MODEL)
+            models = available_models()
+            hint = ("；可用模型：" + "、".join(model.name for model in models)) if models else ""
+            raise FileNotFoundError(f"RT 资产不存在：{args.asset}{hint}")
+        encoder_dir = args.model or (args.asset.parent if (args.asset.parent / "tokenizer.json").exists() else default_model())
         encoder = LocalPromptEncoder(encoder_dir)
         monitor.start()
         console.start_status(monitor)

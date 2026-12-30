@@ -12,6 +12,99 @@ from ..runtime.settings import RT_OPERATORS, rt_operators, add_rt_operators, LOC
 
 NATIVE=Path(__file__).resolve().parents[1]/'native'
 
+def cache_root():
+    """Worker build and SPIR-V cache root under RT_HOME."""
+    return LOCAL/'build'
+
+def local_tool(name):
+    """Find a bundled tool under RT_HOME/tools/glslang for this platform, else its PATH name."""
+    suffix='.exe' if os.name=='nt' else ''
+    for relative in ('tools/glslang/bin','tools/glslang/mingw64/bin'):
+        candidate=LOCAL/relative/(name+suffix)
+        if candidate.exists():return str(candidate)
+    return name
+
+def _is_link(path):
+    if path.is_symlink():return True
+    is_junction=getattr(path,'is_junction',None)
+    if is_junction is not None:
+        try:return is_junction()
+        except OSError:return False
+    if os.name=='nt':
+        try:return path.lstat().st_reparse_tag in (0xA0000003,0xA000000C)
+        except (OSError,AttributeError):return False
+    return False
+
+def _remove_entry(path):
+    """Delete one cache entry without recursing through symlinks or junctions."""
+    try:
+        if _is_link(path):
+            try:path.unlink()
+            except OSError:path.rmdir()
+        elif path.is_dir():shutil.rmtree(path)
+        else:path.unlink()
+        return True
+    except OSError:
+        return False
+
+def _complete_build(entry):
+    """Match build(): a reusable directory has the worker executable and a full 64-hex key marker."""
+    if _is_link(entry) or not entry.is_dir():return False
+    executable=entry/('rt_optical_resident.exe' if os.name=='nt' else 'rt_optical_resident')
+    if not executable.is_file():return False
+    try:key=(entry/'complete').read_text(encoding='utf8').strip()
+    except (OSError,UnicodeDecodeError):return False
+    return bool(re.fullmatch(r'[0-9a-f]{64}',key))
+
+def _inside(path, root):
+    try:path.relative_to(root);return True
+    except ValueError:return False
+
+def clean_cache(keep=0, *, cache=None):
+    """Remove cached workers and SPIR-V modules, retaining the `keep` newest complete builds."""
+    if keep<0:raise ValueError('keep must be zero or positive')
+    cache=cache_root() if cache is None else Path(cache)
+    summary={'builds_removed':0,'builds_kept':0,'shaders_removed':0,'shaders_kept':0,'skipped':0}
+    if not cache.is_dir():return summary
+    try:entries=list(cache.iterdir())
+    except OSError:summary['skipped']+=1;return summary
+    shader_cache=cache/'shader-cache'
+    complete=[]
+    for entry in entries:
+        if entry.name=='shader-cache':continue
+        if _complete_build(entry):complete.append(entry)
+        elif _remove_entry(entry):summary['builds_removed']+=1
+        else:summary['skipped']+=1
+    def marker_time(entry):
+        try:return ((entry/'complete').stat().st_mtime,entry.name)
+        except OSError:return (0.0,entry.name)
+    complete.sort(key=marker_time,reverse=True)
+    kept,removed=complete[:keep],complete[keep:]
+    survivors=list(kept)
+    for entry in removed:
+        if _remove_entry(entry):summary['builds_removed']+=1
+        else:summary['skipped']+=1;survivors.append(entry)
+    summary['builds_kept']=len(kept)
+    referenced=set()
+    for entry in survivors:
+        for module in entry.glob('*.spv'):
+            try:referenced.add(hashlib.sha256(module.read_bytes()).hexdigest())
+            except OSError:pass
+    if _is_link(shader_cache):
+        summary['skipped']+=1
+    elif _inside(shader_cache.resolve(),cache.resolve()) and shader_cache.is_dir():
+        try:modules=list(shader_cache.iterdir())
+        except OSError:modules=[];summary['skipped']+=1
+        for entry in modules:
+            keep_module=False
+            if entry.is_file() and not _is_link(entry) and entry.suffix=='.spv':
+                try:keep_module=hashlib.sha256(entry.read_bytes()).hexdigest() in referenced
+                except OSError:pass
+            if keep_module:summary['shaders_kept']+=1
+            elif _remove_entry(entry):summary['shaders_removed']+=1
+            else:summary['skipped']+=1
+    return summary
+
 def build(spec, output=None, *, backend='standard'):
     if backend not in BACKENDS:
         raise ValueError(f'Unknown backend {backend!r}; expected one of {BACKENDS}')
@@ -54,11 +147,8 @@ def build(spec, output=None, *, backend='standard'):
     digest.update(resident_optimized.encode())
     digest.update(shader_fp16.encode())
     for p in files: digest.update(p.relative_to(NATIVE).as_posix().encode());digest.update(p.read_bytes())
-    local_compiler=LOCAL/'tools/glslang/bin/glslangValidator.exe'
-    if not local_compiler.exists():local_compiler=LOCAL/'tools/glslang/mingw64/bin/glslangValidator.exe'
-    shader_compiler=os.environ.get('RT_GLSLANG',str(local_compiler) if local_compiler.exists() else 'glslangValidator')
-    local_validator=local_compiler.with_name('spirv-val.exe')
-    validator=os.environ.get('RT_SPIRV_VAL',str(local_validator) if local_validator.exists() else 'spirv-val')
+    shader_compiler=os.environ.get('RT_GLSLANG') or local_tool('glslangValidator')
+    validator=os.environ.get('RT_SPIRV_VAL') or local_tool('spirv-val')
     for tool in (shader_compiler,validator,os.environ.get('CXX','g++')):
         if not shutil.which(tool): raise RuntimeError(f'Build tool {tool} is required; install the Vulkan SDK and a C++17 compiler')
     version=subprocess.run([shader_compiler,'--version'],capture_output=True,text=True)
@@ -70,7 +160,7 @@ def build(spec, output=None, *, backend='standard'):
     digest.update(str(vector_decode).encode())
     digest.update(Path(__file__).read_bytes())
     build_key=digest.hexdigest()
-    target=Path(output) if output else LOCAL/'build'/build_key[:20]
+    target=Path(output) if output else cache_root()/build_key[:20]
     executable=target/('rt_optical_resident.exe' if os.name=='nt' else 'rt_optical_resident')
     marker=target/'complete'
     if executable.exists() and marker.is_file() and marker.read_text(encoding='utf8')==build_key: return executable
@@ -130,7 +220,7 @@ def build(spec, output=None, *, backend='standard'):
     flags=['-static-libgcc','-static-libstdc++','-Wl,-Bstatic,--whole-archive','-lwinpthread','-Wl,--no-whole-archive,-Bdynamic','-lvulkan-1'] if os.name=='nt' else ['-lvulkan','-pthread']
     commands += [[os.environ.get('CXX','g++'),'-std=c++17','-O3','-ffp-contract=off','-I'+str(target),'-I'+str(NATIVE/'include'),str(NATIVE/'src/optical_resident.cpp'),*flags,'-o',str(executable)]]
     options={'creationflags':subprocess.CREATE_NO_WINDOW} if os.name=='nt' else {}
-    shader_cache=LOCAL/'build'/'shader-cache'
+    shader_cache=cache_root()/'shader-cache'
     include_pattern=re.compile(r'^\s*#\s*include\s+["<]([^">]+)[">]')
     pending_cache={}
     def include_closure(source):
@@ -210,9 +300,24 @@ def add_features(parser):
                         help='resident optimized path, default on; --no-optimize restores history BLAS and eager vocabulary')
 
 def main(argv=None):
-    p=argparse.ArgumentParser(prog='rt-build',description=__doc__);p.add_argument('model',type=Path);p.add_argument('--output',type=Path)
+    p=argparse.ArgumentParser(prog='rt-build',description=__doc__)
+    p.add_argument('model',type=Path,nargs='?',help='Asset directory (required unless --clean is given)')
+    p.add_argument('--output',type=Path)
+    p.add_argument('--clean',action='store_true',
+                   help='Remove cached workers and SPIR-V modules under RT_HOME/build, keep the newest builds, and exit')
+    p.add_argument('--keep',type=int,default=None,metavar='N',
+                   help='With --clean, keep the N newest complete builds and the SPIR-V modules they reference (default 0)')
     add_features(p)
     args=p.parse_args(argv)
+    if args.clean:
+        if args.model is not None or args.output is not None:
+            p.error('--clean cannot be combined with a model or --output')
+        keep=0 if args.keep is None else args.keep
+        if keep<0:p.error('--keep must be zero or positive')
+        print(json.dumps({'cache':str(cache_root()),**clean_cache(keep)},ensure_ascii=False))
+        return
+    if args.keep is not None:p.error('--keep requires --clean')
+    if args.model is None:p.error('the following arguments are required: model')
     if args.backend == 'shader_tensor' and args.rt_fusion is not None:
         p.error('--backend shader_tensor does not use --rt-fusion')
     configure_environment(mantissa=args.mantissa,rt_fusion=args.rt_fusion,rt_tree=args.rt_tree,rt_ops=args.rt_ops,

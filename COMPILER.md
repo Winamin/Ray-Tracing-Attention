@@ -52,6 +52,7 @@ rt-build DIR [--output DIR]
                   [--rt-fusion {off,ray,hybrid}] [--rt-tree {direct,cached,geometric}] [--rt-ops LIST]
                   [--mantissa {shader,rt}] [--shader-fp16 | --no-shader-fp16]
                   [--optimize | --no-optimize]
+rt-build --clean [--keep N]
 ```
 
 | Option | Effect |
@@ -59,7 +60,9 @@ rt-build DIR [--output DIR]
 | `--output DIR` | Asset directory. Defaults to `RT_HOME/models/<source name>`. An existing `optical_model.bin` in that directory aborts the run. |
 | `--inspect` | Print the model specification as JSON and exit without writing assets. |
 | `--no-build` | Export the asset directory and skip the native build. |
-| `--activate` | Write `active_model.json` so `rt-chat` uses the new model by default. |
+| `--activate` | Write `active_model.json` so `rt-chat` uses the new model by default. The directory is stored relative to `RT_HOME` (or the repository) when it lies inside one, so moving the workspace keeps the selection valid. |
+| `--clean` | Remove cached workers and SPIR-V modules under `RT_HOME/build` and exit; takes no asset directory. |
+| `--keep N` | With `--clean`, retain the `N` newest complete builds and the SPIR-V modules they reference. Defaults to `0`, clearing the cache. |
 | `--fp16` | Decode the selected Q4_K, Q6_K, or NVFP4 coefficients to F16 at export time. |
 | `--fp16-scope SCOPE` | Which tensors `--fp16` converts: `all` (default), `recurrent_ffn`, `ffn`, `ffn_word`, or `geometry`. |
 | `--backend` | Select `standard`, `rt_function` or the llama.cpp-based `shader_tensor` worker. Use the same backend when starting chat. |
@@ -117,7 +120,9 @@ Required tools:
 | SPIR-V validator | `spirv-val` next to the shader compiler, otherwise `spirv-val` | `RT_SPIRV_VAL` |
 | C++ compiler | `g++` | `CXX` |
 
-Builds are cached in `RT_HOME/build/<key>`. A cached build is reused when the executable exists and its `complete` marker matches the key. The key covers the generated model configuration, native sources, the build script, glslang's vector-decode support, and the feature switches `RT_MANTISSA`, `RT_FUSION`, `RT_SHADER_FP16`, `RT_OPTIMIZE`, `RT_TREE`, `RT_OPS` and the Shader + Tensor Core backend selection. Select the same switches when starting `rt-chat`. Switching modes reuses the exported model.
+Builds are cached in `RT_HOME/build/<key>`. A cached build is reused when the executable exists and its `complete` marker matches the key. The key covers the generated model configuration, native sources, the build script, glslang's vector-decode support, and the feature switches `RT_MANTISSA`, `RT_FUSION`, `RT_SHADER_FP16`, `RT_OPTIMIZE`, `RT_TREE`, `RT_OPS` and the Shader + Tensor Core backend selection. Select the same switches when starting `rt-chat`. Switching modes reuses the exported model. `rt-build --clean --keep N` removes older cached builds and the `RT_HOME/build/shader-cache` modules no retained build references. A build counts as complete only when its worker executable and a full 64-character key in `complete` are present; incomplete or legacy directories are removed even when kept. Entries that cannot be deleted, such as a worker still running on Windows, are left in place and reported under `skipped`; a linked `shader-cache` directory is not followed.
+
+`rt-chat` resolves its default model when it starts: `RT_MODEL` first, then the directory recorded in `RT_HOME/active_model.json` while it still holds an export (`optical_model.bin`), otherwise the newest export among `RT_HOME/models/*/optical_model.bin`. An unreadable or stale activation record is ignored instead of failing the launch; `--asset` still overrides the result.
 
 The geometric worker can store a Vulkan pipeline cache beside its executable. A matching driver, device, cache UUID and checksum allow later workers to reuse it. Missing or invalid files and read-only build directories fall back to pipeline creation. This cache contains driver binaries and is independent of conversation caching.
 
@@ -128,7 +133,7 @@ Compiler-specific variables are listed here.
 | Variable | Meaning |
 |---|---|
 | `RT_HOME` | Local data root for models, build cache, tools, and sessions. Defaults to `.local` beside the package. |
-| `RT_MODEL` | Model directory that overrides the activated model. |
+| `RT_MODEL` | Model directory that overrides the activated model. Without it, the active record or the newest local export is used. |
 | `RT_GLSLANG` | Shader compiler path. |
 | `RT_SPIRV_VAL` | SPIR-V validator path. |
 | `CXX` | C++ compiler path. |
