@@ -1,6 +1,6 @@
 # Ray Tracing Attention
 
-[English](README.md) · [快速开始](#快速开始) · [注意力论文](docs/paper/RT注意力机制.pdf) · [实验设计](TESTING.zh-CN.md) · [文档导航](docs/README.md)
+[English](README.md) · [快速开始](#快速开始) · [注意力论文](docs/paper/Ray%20Tracing%20Attention.pdf) · [实验设计](TESTING.zh-CN.md) · [文档导航](docs/README.md)
 
 **大模型推理中，哪些计算可以交给 RT Core？哪些求交结果可以复用？** Ray Tracing Attention 是一个基于 Vulkan 的 GPU 常驻推理原型，研究如何在注意力、投影和其他模型算子之间复用几何计算。注意力层让相同的量化键共享点积分数。分块 NVFP4 投影让多个输出通道共享一行输入的乘积，并尝试用射线在线读取和归约这些乘积。通过 [七个可选算子](#七个可选算子)，嵌入、归一化、旋转、注意力、递推与词表选择也能复用固定几何。
 
@@ -45,7 +45,7 @@
 
 ![固定码对、逆根插值、分数比较、成对缩放与双通道求和在七个算子中的复用](docs/images/rt_operators.png)
 
-[矢量图](docs/images/rt_operators.pdf) · [重绘脚本](docs/figures/research_figure_pipeline/generate_rt_operators.py) · [论文第 10 节](docs/paper/RT注意力机制.pdf#page=12)
+[矢量图](docs/images/rt_operators.pdf) · [重绘脚本](docs/figures/research_figure_pipeline/generate_rt_operators.py) · [论文第 6 节](docs/paper/Ray%20Tracing%20Attention.pdf#page=8)
 
 | 开关 | RT Core 求交提供的结果 | 着色器保留的工作 |
 |---|---|---|
@@ -90,7 +90,7 @@ rt-chat --backend rt_function --mantissa rt --rt-fusion ray --rt-tree cached --r
 
 ## 论文与实现
 
-- [Ray Tracing Attention](docs/paper/RT注意力机制.pdf) 的第 2–5 节介绍注意力与门控，第 7–9 节推导数字乘积、几何叶缓存和常驻执行，第 10 节给出七项扩展。
+- [Ray Tracing Attention](docs/paper/Ray%20Tracing%20Attention.pdf) 以 RT Core 上完整神经网络前向计算所需的数学算子为主线：第 2 节定义接口与覆盖，第 3–6 节展开几何算术、投影和网络组合，第 7–9 节以因果注意力为算例，第 10–11 节讨论误差与执行开销。
 - [Ray-Traced Product Tables for NVFP4 Projections](docs/paper/Ray-Traced%20Product%20Tables%20for%20NVFP4%20Projections.pdf) 比较五路原值恢复、静态网格与单三角形双路直读，也列出常驻推理已用求交执行的算术。论文中的研究建表方案尚未接入常驻推理。
 - [键包索引](ray_tracing/native/shaders/resident_rt_function_key_index.comp) · [数字表](ray_tracing/native/shaders/rt_digit_tables.glsl) · [缓存树](ray_tracing/native/shaders/resident_rt_cached_tree.glsl) · [几何取值与归约](ray_tracing/native/shaders/rt_geometric_leaves.glsl) · [原生调度](ray_tracing/native/src/resident_rt_function_runtime.inl)
 - [嵌入、归一化与旋转](ray_tracing/native/shaders/resident_rt_math.glsl) · [成对缩放与词表选择](ray_tracing/native/shaders/rt_extended_ops.glsl) · [双通道求和](ray_tracing/native/shaders/rt_two_sums.glsl)
