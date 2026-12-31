@@ -69,8 +69,7 @@ SOFTWARE.
 The RT-local prefill scheduling was implemented for this project's existing
 class records and compensated arithmetic after studying the following public
 implementations. No upstream rendering or attention kernel is vendored by this
-change. Fixed revisions and measured experiments are recorded in
-[the shader engineering report](docs/archive/measurements/2026-11/attention_graphics_prefill_2026-11-11.md).
+change.
 
 - AMD FidelityFX-SPD and FidelityFX-SSSR: subgroup work distribution, barriers,
   and compact work lists (MIT).

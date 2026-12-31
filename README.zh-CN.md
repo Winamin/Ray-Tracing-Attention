@@ -1,12 +1,12 @@
 # Ray Tracing Attention
 
-[English](README.md) · [快速开始](#快速开始) · [注意力论文](docs/paper/Ray%20Tracing%20Attention.pdf) · [实验设计](TESTING.zh-CN.md) · [文档导航](docs/README.md)
+[English](README.md) · [快速开始](#快速开始) · [注意力论文](docs/paper/Ray%20Tracing%20Attention.pdf) · [实验设计](TESTING.zh-CN.md) · [架构说明](docs/architecture/rt_function.md)
 
 **大模型推理中，哪些计算可以交给 RT Core？哪些求交结果可以复用？** Ray Tracing Attention 是一个基于 Vulkan 的 GPU 常驻推理原型，研究如何在注意力、投影和其他模型算子之间复用几何计算。注意力层让相同的量化键共享点积分数。分块 NVFP4 投影让多个输出通道共享一行输入的乘积，并尝试用射线在线读取和归约这些乘积。通过 [七个可选算子](#七个可选算子)，嵌入、归一化、旋转、注意力、递推与词表选择也能复用固定几何。
 
 ![六个位置共享三次评分，NVFP4 数字表、三角形叶值读取与双通道归约](docs/images/rt_attention_trees.png)
 
-[矢量架构图](docs/images/rt_attention_trees.pdf) · [重绘脚本](docs/figures/research_figure_pipeline/generate_attention_trees.py) · [完整推理流程与共享乘积表](docs/images/ray_tracing_attention_workflow.png)
+[矢量架构图](docs/images/rt_attention_trees.pdf) · [完整推理流程与共享乘积表](docs/images/ray_tracing_attention_workflow.png)
 
 图 (a) 展示 `rt_function` 后端在 `ray` 融合模式下的注意力计算。在默认关闭算子扩展时，图 (b) 左侧的数字乘积供投影和 QK 共享，右侧的叶表只用于投影。图 (c) 和 (d) 中，橙色和青色分别追踪同一次命中返回的高、低两段。
 
@@ -45,7 +45,7 @@
 
 ![固定码对、逆根插值、分数比较、成对缩放与双通道求和在七个算子中的复用](docs/images/rt_operators.png)
 
-[矢量图](docs/images/rt_operators.pdf) · [重绘脚本](docs/figures/research_figure_pipeline/generate_rt_operators.py) · [论文第 6 节](docs/paper/Ray%20Tracing%20Attention.pdf#page=8)
+[矢量图](docs/images/rt_operators.pdf) · [论文第 6 节](docs/paper/Ray%20Tracing%20Attention.pdf#page=8)
 
 | 开关 | RT Core 求交提供的结果 | 着色器保留的工作 |
 |---|---|---|
@@ -83,17 +83,19 @@ rt-chat --backend rt_function --mantissa rt --rt-fusion ray --rt-tree cached --r
 
 | 其他对照 | 计算方式 |
 |---|---|
-| `--backend rt_function --mantissa rt --rt-fusion hybrid --no-shader-fp16` | RT Hybrid 把 24 位有效数拆成 18 位高部和 6 位低部。一次求交返回三个高部的三倍乘积，着色器补回低位、查表并归约。使用默认的 `direct` 设置。 |
+| `--backend rt_function --mantissa rt --rt-fusion hybrid --no-shader-fp16` | 居中静态网格每次查询生成两个尾数的三倍积，着色器负责解码、位打包、权重幅值选择和归约。使用默认的 `direct` 设置。 |
 | `--backend shader_tensor` | 支持的预填充投影使用 Vulkan 协作矩阵，可在支持的 NVIDIA GPU 上使用 Tensor Core。单词元解码使用着色器。 |
 
-[模型与导出格式](COMPILER.md) · [运行配置](CONFIGURATION.md) · [正确性与实验设计](TESTING.zh-CN.md)
+[模型与导出格式](COMPILER.md) · [运行配置](ray_tracing/runtime/settings.py) · [正确性与实验设计](TESTING.zh-CN.md)
 
 ## 论文与实现
 
 - [Ray Tracing Attention](docs/paper/Ray%20Tracing%20Attention.pdf) 以 RT Core 上完整神经网络前向计算所需的数学算子为主线：第 2 节定义接口与覆盖，第 3–6 节展开几何算术、投影和网络组合，第 7–9 节以因果注意力为算例，第 10–11 节讨论误差与执行开销。
-- [Ray-Traced Product Tables for NVFP4 Projections](docs/paper/Ray-Traced%20Product%20Tables%20for%20NVFP4%20Projections.pdf) 比较五路原值恢复、静态网格与单三角形双路直读，也列出常驻推理已用求交执行的算术。论文中的研究建表方案尚未接入常驻推理。
+- [Ray-Traced Product Tables for NVFP4 Projections](docs/paper/Ray-Traced%20Product%20Tables%20for%20NVFP4%20Projections%20v2.pdf) 比较五路原值恢复、静态网格与单三角形双路直读。常驻推理采用居中静态网格生成尾数三倍积，论文也列出运行时由求交承担的算术。
 - [键包索引](ray_tracing/native/shaders/resident_rt_function_key_index.comp) · [数字表](ray_tracing/native/shaders/rt_digit_tables.glsl) · [缓存树](ray_tracing/native/shaders/resident_rt_cached_tree.glsl) · [几何取值与归约](ray_tracing/native/shaders/rt_geometric_leaves.glsl) · [原生调度](ray_tracing/native/src/resident_rt_function_runtime.inl)
 - [嵌入、归一化与旋转](ray_tracing/native/shaders/resident_rt_math.glsl) · [成对缩放与词表选择](ray_tracing/native/shaders/rt_extended_ops.glsl) · [双通道求和](ray_tracing/native/shaders/rt_two_sums.glsl)
-- [论文源码与归档](docs/paper/README.md) · [几何算术](docs/architecture/rt_function.md) · [代码地图](docs/reference/file-map.md)
+- [几何算术](docs/architecture/rt_function.md) · [原生实现](ray_tracing/native/)
+
+当前发布包含核心实现与论文 PDF，不附实验记录、分析脚本和论文源码包。
 
 [Apache-2.0](LICENSE) · [第三方声明](THIRD_PARTY.md) · [NOTICE](NOTICE)

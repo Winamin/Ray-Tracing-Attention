@@ -1,6 +1,6 @@
 # rt_function 的几何运算与执行路径
 
-[Adreno 750 适配](adreno750.md) · [实验设计](../../TESTING.zh-CN.md) · [注意力论文](../paper/RT注意力机制.pdf) · [综合稿存档](../paper/archive/2026-12-27/Ray%20Tracing%20Attention.pdf)
+[Adreno 750 适配](adreno750.md) · [实验设计](../../TESTING.zh-CN.md) · [注意力论文](../paper/Ray%20Tracing%20Attention.pdf)
 
 `rt-chat --backend rt_function` 选择几何 Attention 和 MLP，并启用相应的词表读出。Vulkan 的 ray query 提供命中距离 `t`、两个重心坐标 `u,v` 和图元身份。Shader 负责拆位、选路、调度、同步、查表以及部分浮点运算。默认保留原有嵌入、归一化、旋转与递推算法。`--rt-ops` 可以为这些阶段选择求交原语，历史打包仍由着色器完成。
 
@@ -28,7 +28,7 @@
 [几何构建](../../ray_tracing/native/src/rt_function_arithmetic.hpp)和[原语](../../ray_tracing/native/shaders/rt_function_arithmetic.glsl)共享一个算术 TLAS。每个实例占射线掩码的一位，`off`、`ray`、`hybrid` 分别有 5、8、7 个实例。系数平面树有单独的 TLAS 组。几何随 worker 建立，各层和 token 复用。
 
 - 斜率面和单位面做尾数加减、除法及倒数。标量指数对二进制指数做范围缩减，在 4096 段 `2^x` 折线上插值，再恢复指数。默认最大值由 `rtMaximumChoice` 按 IEEE 754 符号和幅度位比较。
-- 尾数三角形的直角边为 `L=32/3`。从 `(m1,m2,−m0)` 沿 `(0,0,L)` 发射，得到 `32(t,u,v)=3(m0,m1,m2)`。RT Hybrid 将归一化尾数写成 `(64h+l)·2^-24`，只让高部 `h·2^-18` 参与求交。Shader 将读数舍入到 `2^-18` 网格并补回 `3l·2^-24`，保留每三列一次查询的分工。`--mantissa shader` 对同一操作直接相乘。
+- 当前三倍尾数使用 `rt_function_grid.glsl` 的居中静态网格：每轴 32 格、2048 个三角形，位于 `z=16`。对 `[1/2,1)` 的两个尾数，通过指数位得到 `[1,2)` 的射线分量，再按低位余数识别舍入中点。图元号提供粗坐标、重心提供格内量，一次仿射加减后以指数位缩放；没有低六位补乘、残差恢复、FMA 或 `roundEven`。正式建表每线程处理两列，一次双路查询后形成两组原值与三倍积；在线 QK 同样只需一次双路查询，兼容接口的第三项为已知填充值时不再查询。三列兼容路径通常用两次查询形成三组二元表，即六标量中间态，再交给同一完整投影消费者。Shader 保留射线编码、一次精确居中减法、仿射读出及符号/指数打包；`--mantissa shader` 直接相乘。
 - 融合时，原比较面所在的槽位用于双通道求和，另建 SwiGLU 与 sigmoid 曲面。`ray` 还建立负区间指数曲面。
 - 未命中、无效系数平面或异常结果通过状态缓冲区上报。极端指数根据原语走标量路径或精确整数累加。每个场的校验以其实际使用的返回量为准。
 
@@ -62,7 +62,7 @@ FP16 选项只在组内使用半精度，之后转为 FP32。过小、过大的�
 
 启用优化且共享输入的总输出行数大于基础建表作业数时，可缓存交点。`off` 每输入列每行需要 2048 字节，融合时为 1024 字节。路由缓冲区限额 64 MiB，并受设备存储范围约束。工作区不足会缩小批次，单行仍放不下时改用直接射线。范围过宽的行走精确整数路径。该缓存只在当前输入批次内有效。
 
-### Cached RT Tree（注意力论文第 7–8 节）
+### Cached RT Tree（论文第 4–5 节）
 
 启用时使用 `--mantissa rt --rt-fusion ray --rt-tree cached --no-shader-fp16 --optimize`。几何残差加法遇到跨相邻指数的异号近相消时，在较小数的有效数网格上直接计算整数差 `2H−L`，避免距离极短的未命中。
 
@@ -80,7 +80,7 @@ FP16 选项只在组内使用半精度，之后转为 FP32。过小、过大的�
 
 ## 七项可选求交扩展
 
-[英文图](../images/rt_operators.pdf) · [公式和误差条件](../paper/RT注意力机制.pdf#page=12) · [配置说明](../../CONFIGURATION.md#operator-selection)
+[英文图](../images/rt_operators.pdf) · [公式和误差条件](../paper/Ray%20Tracing%20Attention.pdf#page=8) · [配置解析](../../ray_tracing/runtime/settings.py)
 
 `--rt-ops` 与 `RT_OPS` 接受 `none`、`all` 或以逗号分隔的算子名。要求优化开启、Attention 和 MLP 均使用 `rt_function`、融合模式为 `ray`。`qk` 另要求 `--mantissa rt`。编译器为每一项生成 `RT_OP_*` 分支。`/rt` 查看配置，`geometry_rt_operators` 记录编译的算子集。它不代表每次派发都会走对应路径。
 

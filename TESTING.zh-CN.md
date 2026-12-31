@@ -1,6 +1,6 @@
 # 正确性与实验设计
 
-[首页](README.zh-CN.md) · [English](TESTING.md) · [算子分工](README.zh-CN.md#七个可选算子) · [论文与实现](docs/paper/attention_sources.md)
+[首页](README.zh-CN.md) · [English](TESTING.md) · [算子分工](README.zh-CN.md#七个可选算子) · [论文](docs/paper/Ray%20Tracing%20Attention.pdf)
 
 旧实验套件已撤下。下文区分现有正确性检查与待实施的实验方案。当前没有按新方案采集的性能结果。
 

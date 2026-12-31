@@ -1,6 +1,6 @@
 # Correctness and experiment design
 
-[Home](README.md) · [简体中文](TESTING.zh-CN.md) · [Operator map](README.md#seven-optional-operators) · [Paper and implementation](docs/paper/attention_sources.md)
+[Home](README.md) · [简体中文](TESTING.zh-CN.md) · [Operator map](README.md#seven-optional-operators) · [Paper](docs/paper/Ray%20Tracing%20Attention.pdf)
 
 The previous experiment suite has been retired. The numerical checks below exist today. The proposed experiments have no published results.
 

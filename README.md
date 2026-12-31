@@ -1,12 +1,12 @@
 # Ray Tracing Attention
 
-[简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Attention paper](docs/paper/Ray%20Tracing%20Attention.pdf) · [Experiment design](TESTING.md) · [Documentation](docs/README.md)
+[简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Attention paper](docs/paper/Ray%20Tracing%20Attention.pdf) · [Experiment design](TESTING.md) · [Architecture](docs/architecture/rt_function.md)
 
 **Which parts of language model inference can run on RT Cores? When can the model reuse the results of a ray query?** This GPU-resident Vulkan prototype explores how model operators can reuse intersections. Attention shares scores across positions with identical quantized keys. Tiled NVFP4 projections share products across output channels and can use ray queries to read and sum those products at inference time. [Seven optional operators](#seven-optional-operators) extend the approach from token embedding through vocabulary selection.
 
 ![Six positions sharing three scores, NVFP4 digit products, geometric leaf lookup and paired ray sums](docs/images/rt_attention_trees.png)
 
-[Vector figure](docs/images/rt_attention_trees.pdf) · [Figure source](docs/figures/research_figure_pipeline/generate_attention_trees.py) · [Full inference loop and shared product tables](docs/images/ray_tracing_attention_workflow.png)
+[Vector figure](docs/images/rt_attention_trees.pdf) · [Full inference loop and shared product tables](docs/images/ray_tracing_attention_workflow.png)
 
 Panel (a) shows attention in the `rt_function` backend with `ray` fusion. With the optional operators off, projections in (b) and QK share the digit products on the left. Only projections build the leaf tables on the right. In (c) and (d), orange and teal trace the high and low parts returned by the same hit.
 
@@ -45,7 +45,7 @@ At width 2048, the integer leaf table takes 512 KiB per row. Triangle vertices t
 
 ![Code pairs, inverse roots, logit ordering, paired products and reductions across seven model operators](docs/images/rt_operators.png)
 
-[Vector figure](docs/images/rt_operators.pdf) · [Figure source](docs/figures/research_figure_pipeline/generate_rt_operators.py) · [Paper, Section 6](docs/paper/Ray%20Tracing%20Attention.pdf#page=8)
+[Vector figure](docs/images/rt_operators.pdf) · [Paper, Section 6](docs/paper/Ray%20Tracing%20Attention.pdf#page=8)
 
 | Option | What a ray query supplies | What the shader handles |
 |---|---|---|
@@ -83,17 +83,19 @@ Selecting `--backend rt_function` alone defaults to `--mantissa shader --rt-fusi
 
 | Other comparisons | Computation |
 |---|---|
-| `--backend rt_function --mantissa rt --rt-fusion hybrid --no-shader-fp16` | RT Hybrid splits each 24-bit significand into 18 high and 6 low bits. One hit triples three high parts. The shader restores the low contributions, looks up products and reduces them. Keep the default `direct` setting. |
+| `--backend rt_function --mantissa rt --rt-fusion hybrid --no-shader-fp16` | A centered static grid produces two mantissa triples per query. The shader decodes and packs the products, selects weight magnitudes and reduces them. Keep the default `direct` setting. |
 | `--backend shader_tensor` | Supported prefill projections use Vulkan cooperative matrices, which can use Tensor Cores on compatible NVIDIA GPUs. Single-token decoding uses shaders. |
 
-[Model formats and export](COMPILER.md) · [Runtime options](CONFIGURATION.md) · [Correctness and experiment design](TESTING.md)
+[Model formats and export](COMPILER.md) · [Runtime options](ray_tracing/runtime/settings.py) · [Correctness and experiment design](TESTING.md)
 
 ## Papers and implementation
 
 - [Ray Tracing Attention](docs/paper/Ray%20Tracing%20Attention.pdf) presents mathematical operators for complete neural-network forward computation on RT Cores. Section 2 defines the operator interface. Sections 3–6 develop the arithmetic and show how the operators fit together. Sections 7–9 use causal attention as a worked example. Sections 10–11 discuss error propagation and execution costs.
-- [Ray-Traced Product Tables for NVFP4 Projections](docs/paper/Ray-Traced%20Product%20Tables%20for%20NVFP4%20Projections.pdf) compares five inputs per ray with direct reads of two products from a static grid or a single triangle. These research paths remain separate from resident inference. The paper also maps the arithmetic already handled by ray queries in the resident runtime.
+- [Ray-Traced Product Tables for NVFP4 Projections](docs/paper/Ray-Traced%20Product%20Tables%20for%20NVFP4%20Projections%20v2.pdf) compares five inputs per ray with direct reads of two products from a static grid or a single triangle. The resident runtime uses the centered static grid for mantissa triples. The paper also maps the arithmetic handled by ray queries in the runtime.
 - [Key index](ray_tracing/native/shaders/resident_rt_function_key_index.comp) · [Digit table](ray_tracing/native/shaders/rt_digit_tables.glsl) · [Cached tree](ray_tracing/native/shaders/resident_rt_cached_tree.glsl) · [Geometric lookup and reduction](ray_tracing/native/shaders/rt_geometric_leaves.glsl) · [Native dispatch](ray_tracing/native/src/resident_rt_function_runtime.inl)
 - [Embedding, normalization and rotation](ray_tracing/native/shaders/resident_rt_math.glsl) · [Paired scaling and logit selection](ray_tracing/native/shaders/rt_extended_ops.glsl) · [Dual sums](ray_tracing/native/shaders/rt_two_sums.glsl)
-- [Paper sources and archive](docs/paper/README.md) · [Geometric arithmetic](docs/architecture/rt_function.md) · [Source map](docs/reference/file-map.md)
+- [Geometric arithmetic](docs/architecture/rt_function.md) · [Native implementation](ray_tracing/native/)
+
+This release includes the core implementation and paper PDFs. Experiment records, analysis scripts and paper source packages are not included.
 
 [Apache-2.0](LICENSE) · [Third-party declarations](THIRD_PARTY.md) · [NOTICE](NOTICE)

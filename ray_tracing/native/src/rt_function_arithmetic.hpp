@@ -79,6 +79,16 @@ public:
 #endif
         constexpr float leg = RT_PRODUCT_LEG;
         triangle({0.f, 0.f, 0.f}, {leg, 0.f, 0.f}, {0.f, leg, 0.f});
+        // Primitive zero is reserved for historical replay. Current product
+        // rays start at z=13 and only reach the centered grid at z=16.
+        for (uint32_t j = 0; j < 32u; ++j)
+            for (uint32_t i = 0; i < 32u; ++i)
+            {
+                const float x = -1.f + float(i) / 16.f, y = -1.f + float(j) / 16.f, d = 1.f / 16.f;
+                triangle({x,y,16.f}, {x+d,y,16.f}, {x,y+d,16.f});
+                triangle({x+d,y+d,16.f}, {x,y+d,16.f}, {x+d,y,16.f});
+            }
+        triangleCounts[RT_PRODUCT_FIELD] += 2048u;
 #if RT_FUSION
         const auto strip = [&](uint32_t field, float width, float a, float b, float za, float zb)
         {

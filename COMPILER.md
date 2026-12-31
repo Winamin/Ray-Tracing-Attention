@@ -66,7 +66,7 @@ rt-build --clean [--keep N]
 | `--fp16` | Decode the selected Q4_K, Q6_K, or NVFP4 coefficients to F16 at export time. |
 | `--fp16-scope SCOPE` | Which tensors `--fp16` converts: `all` (default), `recurrent_ffn`, `ffn`, `ffn_word`, or `geometry`. |
 | `--backend` | Select `standard`, `rt_function` or the llama.cpp-based `shader_tensor` worker. Use the same backend when starting chat. |
-| `--rt-ops` | Compile [optional ray operators](CONFIGURATION.md#operator-selection) for optimized `rt_function` with `ray` fusion. Use `none` (default), `all` or a comma-separated subset. `qk` requires `--mantissa rt`. |
+| `--rt-ops` | Compile [optional ray operators](README.md#seven-optional-operators) for optimized `rt_function` with `ray` fusion. Use `none` (default), `all` or a comma-separated subset. `qk` requires `--mantissa rt`. |
 | `--rt-tree` | Select `direct`, `cached` (integer leaf buffer), or `geometric` (ray queries for leaf values and tree sums). Both cache modes require RT mantissas, `ray` fusion, shader FP16 off and optimization on. |
 | `--mantissa` | Mantissa backend compiled into the worker: `shader` (default) or `rt` triangle intersections. |
 | `--rt-fusion` | Select `off` (default), `ray` or `hybrid` for the `rt_function` worker. The two fused modes change rounding and may change the selected tokens. |

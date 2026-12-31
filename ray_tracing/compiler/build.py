@@ -127,7 +127,7 @@ def build(spec, output=None, *, backend='standard'):
     model_config=''.join(f'#define {name} {value}\n' for name,value in spec.defines().items())
     model_config += f'#define RT_RESIDENT_OPTIMIZED {resident_optimized}\n'
     model_config += f'#define RT_FUSION {FUSION_MODES.index(fusion)}\n'
-    # Hybrid RT uses one product-triangle hit for three input coordinates,
+    # Hybrid RT uses centered static-grid hits for pairs of input coordinates,
     # then shares the multiples across all consuming channels. Off and ray
     # retain the full weighted pair tree when FP16 is disabled.
     pair_planes = mantissa_backend == 'rt' and shader_fp16 == '0' and fusion != 'hybrid'
